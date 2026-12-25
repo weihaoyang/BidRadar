@@ -490,14 +490,14 @@ def create_app() -> FastAPI:
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    @app.get("/", include_in_schema=False)
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     def index() -> FileResponse:
         index_file = STATIC_DIR / "index.html"
         if not index_file.exists():
             raise HTTPException(status_code=404, detail="Web UI static/index.html not found")
         return FileResponse(index_file)
 
-    @app.get("/api/health")
+    @app.api_route("/api/health", methods=["GET", "HEAD"])
     def health() -> dict[str, Any]:
         config = load_config()
         resolved_db = db_path(config)
@@ -517,7 +517,7 @@ def create_app() -> FastAPI:
             },
         }
 
-    @app.get("/api/sources")
+    @app.api_route("/api/sources", methods=["GET", "HEAD"])
     def list_sources() -> dict[str, Any]:
         engine = _get_engine()
         try:
@@ -543,7 +543,7 @@ def create_app() -> FastAPI:
         finally:
             engine.close()
 
-    @app.get("/api/search")
+    @app.api_route("/api/search", methods=["GET", "HEAD"])
     def api_search(
         keyword: str = Query("", description="搜索关键词（空格分隔）"),
         days: int = Query(30, ge=0, le=365),
@@ -639,7 +639,7 @@ def create_app() -> FastAPI:
         finally:
             engine.close()
 
-    @app.get("/api/export")
+    @app.api_route("/api/export", methods=["GET", "HEAD"])
     def api_export_get(
         format: str = Query("csv", description="csv | json | jsonl | xlsx"),
         keyword: str = Query(""),

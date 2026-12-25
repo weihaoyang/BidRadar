@@ -29,6 +29,9 @@ def test_static_ui_and_health(client):
     assert "BidRadar" in res.text
     assert "<dialog" in res.text
 
+    head_res = client.head("/")
+    assert head_res.status_code == 200
+
     css = client.get("/static/styles.css")
     assert css.status_code == 200
     js = client.get("/static/app.js")
