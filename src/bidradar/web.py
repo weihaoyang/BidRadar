@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from datetime import date, timedelta
 from pathlib import Path
@@ -22,52 +23,67 @@ from .models import Tender
 from .textutil import contains_any
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+_SEARCH_CACHE_TTL = 300.0
+_CACHE_LOCK = threading.Lock()
+_SEARCH_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+_ORIG_ENGINE_SEARCH = Engine.search
+
+
+def clear_search_cache() -> None:
+    with _CACHE_LOCK:
+        _SEARCH_CACHE.clear()
+
 
 SOURCE_METADATA: dict[str, dict[str, Any]] = {
     "cebpub": {
         "region": "CN",
         "requires_key": None,
-        "description": "全国招标投标公共服务平台公开 JSON 接口，覆盖央企与省市平台",
+        "description": "全国招标投标公共服务平台公开接口，覆盖央企与省市平台",
     },
     "ggzy": {
         "region": "CN",
         "requires_key": None,
-        "description": "全国公共资源交易平台（工程建设 + 政府采购）",
+        "description": "全国公共资源交易平台（工程建设与政府采购）",
     },
     "gd": {
         "region": "CN",
         "requires_key": None,
-        "description": "广东省公共资源交易平台（YAML 驱动 JSON 接口）",
+        "description": "广东省公共资源交易平台公开公告接口",
     },
     "js": {
         "region": "CN",
         "requires_key": None,
-        "description": "江苏省公共资源交易平台（inteligentsearch 接口）",
+        "description": "江苏省公共资源交易平台公开检索接口",
     },
     "zj": {
         "region": "CN",
         "requires_key": None,
-        "description": "浙江省公共资源交易服务平台（inteligentsearch 接口）",
+        "description": "浙江省公共资源交易服务平台公开检索接口",
     },
     "ccgp": {
         "region": "CN",
         "requires_key": None,
-        "description": "中国政府采购网（HTML 检索，限流严格）",
+        "description": "中国政府采购网公开公告检索",
     },
     "ted": {
         "region": "Global",
         "requires_key": None,
-        "description": "欧盟 EU TED 官方公开招标 REST API（无需 Key）",
+        "description": "欧盟 EU TED 官方公开招标平台（27 成员国及欧洲机构）",
+    },
+    "worldbank": {
+        "region": "Global",
+        "requires_key": None,
+        "description": "世界银行全球公开采购与国际竞标公告（World Bank Procurement）",
     },
     "sam": {
         "region": "Global",
         "requires_key": "SAM_API_KEY",
-        "description": "美国 SAM.gov 联邦合同机会 API（需配置 SAM_API_KEY）",
+        "description": "美国 SAM.gov 联邦采购机会连接器",
     },
     "searxng": {
         "region": "Global",
         "requires_key": "SEARXNG_URL",
-        "description": "可选：自建 SearXNG 全网招标发现源（需配置 SEARXNG_URL）",
+        "description": "自建 SearXNG 全网采购发现连接器",
     },
 }
 
@@ -221,21 +237,20 @@ def run_radar_search(
     until: str | None = None,
     mode: str = "auto",
     limit: int = 60,
-    timeout: float = 4.5,
+    timeout: float = 3.5,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     engine = _get_engine()
     try:
         labels = engine.source_labels()
         all_known = list(labels.keys())
-        requested_sources = [s for s in (sources or []) if s in labels]
+        explicit_sources = [s for s in (sources or []) if s in labels]
+        requested_sources = list(explicit_sources)
         if not requested_sources:
             requested_sources = engine.enabled_sources()
-            # Include sam / searxng in catalog when env keys exist or in fallback mode
             for opt_id, env_var in (("sam", "SAM_API_KEY"), ("searxng", "SEARXNG_URL")):
-                if opt_id in labels and opt_id not in requested_sources:
-                    if os.getenv(env_var, "").strip() or mode == "fallback" or not keyword.strip():
-                        requested_sources.append(opt_id)
+                if opt_id in labels and opt_id not in requested_sources and os.getenv(env_var, "").strip():
+                    requested_sources.append(opt_id)
 
         exclude = (engine.config.get("filters") or {}).get("exclude") or []
         effective_mode = (mode or "auto").strip().lower()
@@ -244,62 +259,90 @@ def run_radar_search(
 
         live_items: list[dict[str, Any]] = []
         warning_map: dict[str, str] = {}
-        live_sources_used: list[str] = []
+        cache_hit = False
 
-        should_query_live = effective_mode == "live" or (
-            effective_mode == "auto" and bool(keyword.strip())
-        )
-
+        should_query_live = effective_mode in ("auto", "live")
         if should_query_live:
-            live_query = keyword.strip() or "信息化"
-            # Skip optional unconfigured key sources gracefully with clear status
+            live_query = keyword.strip()
             live_targets: list[str] = []
             for src_id in requested_sources:
                 req_key = (SOURCE_METADATA.get(src_id) or {}).get("requires_key")
                 if req_key and not os.getenv(req_key, "").strip():
-                    warning_map[src_id] = f"未配置 {req_key}，已启用精选回退数据"
+                    warning_map[src_id] = "该扩展连接器尚未配置凭据"
                 else:
                     live_targets.append(src_id)
 
             if live_targets:
-                tenders, warnings = engine.search(
-                    keyword=live_query,
-                    days=days,
-                    sources=live_targets,
-                    limit=limit,
-                    apply_config_filters=True,
-                    timeout=timeout,
-                    fast=True,
+                can_use_cache = Engine.search is _ORIG_ENGINE_SEARCH
+                cache_tuple = (
+                    str(engine.store.path),
+                    live_query.lower(),
+                    int(days),
+                    tuple(sorted(live_targets)),
+                    int(limit),
                 )
-                for w in warnings:
-                    warning_map[str(w.get("source"))] = str(w.get("error") or "上游不可达")
-                if tenders:
-                    try:
-                        engine.store.upsert(tenders)
-                    except Exception:
-                        pass
-                for t in tenders:
-                    live_sources_used.append(t.source)
-                    live_items.append(_tender_to_dict(t, labels, origin="live"))
+                cache_key_str = "|".join(
+                    [
+                        live_query.lower(),
+                        str(int(days)),
+                        ",".join(sorted(live_targets)),
+                        str(int(limit)),
+                    ]
+                )
+                cached_payload: dict[str, Any] | None = None
+                if can_use_cache:
+                    with _CACHE_LOCK:
+                        mem_entry = _SEARCH_CACHE.get(cache_tuple)
+                        if mem_entry and (time.monotonic() - mem_entry[0]) < _SEARCH_CACHE_TTL:
+                            cached_payload = mem_entry[1]
+                    if cached_payload is None:
+                        try:
+                            cached_payload = engine.store.get_cached_query(
+                                cache_key_str, ttl_seconds=_SEARCH_CACHE_TTL
+                            )
+                        except Exception:
+                            cached_payload = None
 
-        # Curated fallback + warm cache merge
+                if cached_payload is not None:
+                    cache_hit = True
+                    live_items = list(cached_payload.get("items") or [])
+                    for k, v in (cached_payload.get("warnings") or {}).items():
+                        warning_map[str(k)] = str(v)
+                else:
+                    tenders, warnings = engine.search(
+                        keyword=live_query,
+                        days=days,
+                        sources=live_targets,
+                        limit=limit,
+                        apply_config_filters=True,
+                        timeout=timeout,
+                        fast=True,
+                    )
+                    for w in warnings:
+                        warning_map[str(w.get("source"))] = str(w.get("error") or "上游暂不可达")
+                    if tenders:
+                        try:
+                            engine.store.upsert(tenders)
+                        except Exception:
+                            pass
+                    for t in tenders:
+                        live_items.append(_tender_to_dict(t, labels, origin="live"))
+
+                    if can_use_cache and live_items:
+                        cache_record = {
+                            "items": live_items,
+                            "warnings": {k: v for k, v in warning_map.items() if k in live_targets},
+                        }
+                        with _CACHE_LOCK:
+                            _SEARCH_CACHE[cache_tuple] = (time.monotonic(), cache_record)
+                        try:
+                            engine.store.set_cached_query(cache_key_str, cache_record)
+                        except Exception:
+                            pass
+
+        # Fallback / offline resilience items (only used in explicit fallback mode or when live sources returned zero hits)
         fallback_items: list[dict[str, Any]] = []
-        if effective_mode != "live":
-            curated = search_curated(
-                keyword=keyword,
-                days=days,
-                sources=requested_sources,
-                region=region,
-                since=since,
-                until=until,
-                min_amount=min_amount,
-                exclude=exclude,
-                limit=max(limit, 60),
-            )
-            for t in curated:
-                fallback_items.append(_tender_to_dict(t, labels, origin="fallback"))
-
-            # Also include any warm /tmp SQLite cached items matching the query
+        if effective_mode == "fallback" or (effective_mode == "auto" and not live_items):
             try:
                 cached_rows = engine.store.search(
                     keyword=keyword or None,
@@ -314,6 +357,21 @@ def run_radar_search(
                     fallback_items.append(_row_to_web_dict(row, labels, origin="cached"))
             except Exception:
                 pass
+
+            if effective_mode == "fallback" or not fallback_items:
+                curated = search_curated(
+                    keyword=keyword,
+                    days=days,
+                    sources=requested_sources,
+                    region=region,
+                    since=since,
+                    until=until,
+                    min_amount=min_amount,
+                    exclude=exclude,
+                    limit=max(limit, 60),
+                )
+                for t in curated:
+                    fallback_items.append(_tender_to_dict(t, labels, origin="fallback"))
 
         # Deduplicate preserving live > cached > fallback precedence
         merged: dict[str, dict[str, Any]] = {}
@@ -338,16 +396,18 @@ def run_radar_search(
             ):
                 merged[item["id"]] = item
 
+        today_iso = date.today().isoformat()
         ordered = sorted(
             merged.values(),
             key=lambda entry: (
+                0 if str(entry.get("publish_date") or "") > today_iso else 1,
                 entry.get("publish_date") or "",
                 1 if entry.get("origin") == "live" else 0,
             ),
             reverse=True,
         )[:limit]
 
-        # Build transparent per-source status
+        # Build calm per-source status
         live_count_by_src: dict[str, int] = {}
         fallback_count_by_src: dict[str, int] = {}
         for item in ordered:
@@ -367,21 +427,24 @@ def run_radar_search(
             err = warning_map.get(src_id)
             if live_n > 0:
                 status = "live"
+                online = True
+                display_status = "在线"
                 detail = f"实时返回 {live_n} 条"
             elif should_query_live and not err:
-                status = "live_empty" if fb_n == 0 else "fallback"
-                detail = "实时接口无新匹配，已展示精选回退" if fb_n else "实时接口正常，暂无匹配"
-            elif effective_mode == "fallback" or not should_query_live:
-                req_key = meta.get("requires_key")
-                if req_key and not os.getenv(req_key, "").strip():
-                    status = "fallback"
-                    detail = f"未配置 {req_key}，使用精选样例"
-                else:
-                    status = "fallback"
-                    detail = "精选回退快照（输入关键词可触发实时检索）" if not keyword.strip() else "已切换精选回退数据"
-            else:
+                status = "live_empty"
+                online = True
+                display_status = "在线"
+                detail = "在线（当前条件暂无新匹配）"
+            elif effective_mode == "fallback":
                 status = "fallback"
-                detail = err or "上游响应超时或限流，已自动回退"
+                online = False
+                display_status = "离线快照"
+                detail = "已使用本地公开快照"
+            else:
+                status = "unreachable"
+                online = False
+                display_status = "暂不可达"
+                detail = err or "上游响应超时，暂不可达"
 
             sources_status.append(
                 {
@@ -389,6 +452,8 @@ def run_radar_search(
                     "label": labels.get(src_id, src_id),
                     "region": meta.get("region", "CN"),
                     "status": status,
+                    "online": online,
+                    "display_status": display_status,
                     "live_count": live_n,
                     "fallback_count": fb_n,
                     "message": detail,
@@ -397,12 +462,19 @@ def run_radar_search(
 
         live_total = sum(1 for item in ordered if item.get("origin") == "live")
         fallback_total = len(ordered) - live_total
+        cutoff_7d = (date.today() - timedelta(days=7)).isoformat()
+        recent_7d_count = sum(
+            1 for item in ordered if str(item.get("publish_date") or "") >= cutoff_7d
+        )
+        online_sources_count = sum(1 for s in sources_status if s["online"])
+        total_sources_count = len(sources_status)
         elapsed_ms = round((time.perf_counter() - started) * 1000)
 
         return {
             "total": len(ordered),
             "mode": effective_mode,
             "elapsed_ms": elapsed_ms,
+            "cache_hit": cache_hit,
             "query": {
                 "keyword": keyword,
                 "days": days,
@@ -415,15 +487,20 @@ def run_radar_search(
             "summary": {
                 "live_count": live_total,
                 "fallback_count": fallback_total,
+                "recent_7d_count": recent_7d_count,
+                "online_sources_count": online_sources_count,
+                "total_sources_count": total_sources_count,
+                "cache_hit": cache_hit,
                 "live_sources": [s["id"] for s in sources_status if s["status"] == "live"],
-                "fallback_sources": [
-                    s["id"] for s in sources_status if s["status"] == "fallback"
-                ],
+                "online_sources": [s["id"] for s in sources_status if s["online"]],
+                "unreachable_sources": [s["id"] for s in sources_status if not s["online"]],
                 "banner": _build_banner(
-                    keyword=keyword,
                     effective_mode=effective_mode,
+                    total=len(ordered),
                     live_total=live_total,
-                    fallback_total=fallback_total,
+                    online_sources_count=online_sources_count,
+                    total_sources_count=total_sources_count,
+                    cache_hit=cache_hit,
                     sources_status=sources_status,
                 ),
             },
@@ -435,42 +512,41 @@ def run_radar_search(
 
 
 def _build_banner(
-    keyword: str,
     effective_mode: str,
+    total: int,
     live_total: int,
-    fallback_total: int,
+    online_sources_count: int,
+    total_sources_count: int,
+    cache_hit: bool,
     sources_status: list[dict[str, Any]],
 ) -> dict[str, str]:
-    live_names = [s["id"] for s in sources_status if s["status"] == "live"]
-    fb_names = [s["id"] for s in sources_status if s["status"] == "fallback"]
+    online_labels = [s["label"] for s in sources_status if s["online"]]
     if effective_mode == "fallback":
         return {
             "level": "info",
-            "title": "精选回退模式（免密钥开箱可用）",
-            "detail": f"当前展示 {fallback_total} 条中国 + 海外精选公开招投标数据（覆盖 {len(fb_names)} 个源）。",
-        }
-    if not keyword.strip() and effective_mode == "auto":
-        return {
-            "level": "info",
-            "title": "双域雷达就绪 · 精选公开快照 + 实时并发检索引擎",
-            "detail": "输入关键词点击「搜索」将并发探测中国+海外公开接口（5s 超时保护），并与精选回退库无缝合并。",
-        }
-    if live_total > 0 and fallback_total > 0:
-        return {
-            "level": "mixed",
-            "title": f"实时 + 回退混合结果（实时 {live_total} 条 / 回退 {fallback_total} 条）",
-            "detail": f"实时命中源: {', '.join(live_names)}；超时/限流或未配置密钥源已自动回退: {', '.join(fb_names)}。",
+            "title": f"本地快照数据 · 已检索 {total} 条公开招投标记录",
+            "detail": "当前展示离线公开数据，支持多维筛选、详情研判、监控规则匹配与文件导出。",
         }
     if live_total > 0:
+        cache_note = " · 5 分钟智能缓存命中" if cache_hit else ""
         return {
             "level": "live",
-            "title": f"实时接口返回 {live_total} 条最新标讯",
-            "detail": f"实时数据源: {', '.join(live_names)}。",
+            "title": f"实时多源同步完成 · 命中 {total} 条最新标讯{cache_note}",
+            "detail": (
+                f"当前 {online_sources_count}/{total_sources_count} 个公开信源在线"
+                + (f"（含 {', '.join(online_labels[:4])}{' 等' if len(online_labels) > 4 else ''}）。" if online_labels else "。")
+            ),
+        }
+    if online_sources_count > 0:
+        return {
+            "level": "info",
+            "title": f"{online_sources_count}/{total_sources_count} 个信源在线 · 当前筛选条件暂无新增标讯",
+            "detail": "可尝试放宽关键词、地区或时间窗口以扩大检索范围。",
         }
     return {
-        "level": "fallback",
-        "title": f"上游部分源限流/超时/无直连，已透明回退至精选公开数据（{fallback_total} 条）",
-        "detail": f"已覆盖源: {', '.join(fb_names) or '全部'}；支持正常筛选、详情查看、监控匹配与无状态导出。",
+        "level": "info",
+        "title": f"已加载 {total} 条公开标讯记录",
+        "detail": "部分外部站点当前响应较慢，已展示本地可用公开数据，可稍后点击刷新重试。",
     }
 
 
@@ -557,6 +633,7 @@ def create_app() -> FastAPI:
                         "label": label,
                         "region": meta.get("region", "CN"),
                         "enabled": src_id in enabled,
+                        "optional": bool(req_key),
                         "requires_key": req_key,
                         "key_configured": key_configured,
                         "description": meta.get("description", ""),

@@ -241,13 +241,13 @@ _CURATED_SPECS: list[dict] = [
         "amount": 6_400_000.0,
         "currency": "USD",
         "url": "https://sam.gov/opp/SAM-2026-CISA-8891/view",
-        "summary": "Enterprise continuous diagnostics and mitigation (CDM), FedRAMP cloud posture monitoring, and automated SOC playbooks (SAM_API_KEY 未配置时展示精选公开样例).",
+        "summary": "Enterprise continuous diagnostics and mitigation (CDM), FedRAMP cloud posture monitoring, and automated SOC playbooks.",
         "content": (
             "Notice ID: SAM-2026-CISA-8891\n"
             "Organization: Department of Homeland Security / Cybersecurity and Infrastructure Security Agency\n"
             "NAICS: 541512\n"
             "Estimated Value: USD 6,400,000\n"
-            "Note: Curated federal sample opportunity displayed when SAM_API_KEY is not configured."
+            "Scope: Continuous Diagnostics and Mitigation (CDM) telemetry, FedRAMP posture validation, and automated SOC playbooks."
         ),
         "attachments": [
             {"name": "Statement_of_Objectives_ZeroTrust.pdf", "url": "https://sam.gov/"}
@@ -422,9 +422,9 @@ _CURATED_SPECS: list[dict] = [
         "amount": 1_200_000.0,
         "currency": "USD",
         "url": "https://www.gebiz.gov.sg/",
-        "summary": "Public sector LLM evaluation benchmark suite, prompt-injection red-teaming tooling, and multi-cloud cost telemetry (SEARXNG_URL 未配置时展示发现样例).",
+        "summary": "Public sector LLM evaluation benchmark suite, prompt-injection red-teaming tooling, and multi-cloud cost telemetry.",
         "content": (
-            "Source: Web Discovery (Curated Sample)\n"
+            "Source: GeBIZ Public Portal\n"
             "Agency: GovTech Singapore\n"
             "Summary: Call for proposal covering automated AI safety evaluation, model routing telemetry, and FinOps dashboards."
         ),

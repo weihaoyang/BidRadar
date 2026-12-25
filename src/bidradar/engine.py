@@ -15,6 +15,7 @@ from .sources.ggzy import GgzySource
 from .sources.sam import SamSource
 from .sources.searxng import SearxngSource
 from .sources.ted import TedSource
+from .sources.worldbank import WorldBankSource
 from .sources.yaml_site import YamlSiteSource, load_site_configs
 from .textutil import contains_any
 
@@ -23,6 +24,7 @@ SOURCE_REGISTRY = {
     "ggzy": GgzySource,
     "ccgp": CcgpSource,
     "ted": TedSource,
+    "worldbank": WorldBankSource,
     "sam": SamSource,
     "searxng": SearxngSource,
 }
@@ -37,6 +39,7 @@ def _sites_dir(config: dict[str, Any]) -> Path:
 class Engine:
     def __init__(self, config: dict[str, Any] | None = None, store: Store | None = None):
         self.config = config or load_config()
+        self._owns_store = store is None
         self.store = store or Store(db_path(self.config))
         self.yaml_configs = load_site_configs(_sites_dir(self.config))
         self._sources: dict[str, Any] = {}
@@ -51,7 +54,7 @@ class Engine:
     def enabled_sources(self) -> list[str]:
         configured = self.config.get("sources") or {}
         names = list(SOURCE_REGISTRY) + list(self.yaml_configs)
-        defaults = {"cebpub", "ggzy", "ted", "gd", "js", "zj"}
+        defaults = {"cebpub", "ggzy", "ted", "worldbank", "gd", "js", "zj"}
         return [name for name in names if configured.get(name, name in defaults)]
 
     def get_source(self, name: str, **kwargs):
@@ -79,6 +82,11 @@ class Engine:
             except Exception:
                 pass
         self._sources.clear()
+        if self._owns_store:
+            try:
+                self.store.close()
+            except Exception:
+                pass
 
     # ---- 搜索 / 同步 ----
     def search(
@@ -97,10 +105,10 @@ class Engine:
         warnings: list[dict] = []
         ephemeral_sources: list[Any] = []
         if fast or timeout is not None:
-            src_timeout = float(timeout or 4.5)
+            src_timeout = float(timeout or 3.5)
             source_objects = []
             for name in names:
-                src = self.get_source(name, timeout=src_timeout, min_interval=0.05, retries=1, backoff=0.1)
+                src = self.get_source(name, timeout=src_timeout, min_interval=0.05, retries=1, backoff=0.05)
                 ephemeral_sources.append(src)
                 source_objects.append((name, src))
         else:

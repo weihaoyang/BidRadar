@@ -54,6 +54,12 @@ CREATE TABLE IF NOT EXISTS alerts (
     sent_at TEXT NOT NULL,
     UNIQUE(watch_id, tender_id)
 );
+
+CREATE TABLE IF NOT EXISTS query_cache (
+    cache_key TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    cached_at REAL NOT NULL
+);
 """
 
 
@@ -314,6 +320,40 @@ class Store:
                 "INSERT OR IGNORE INTO alerts (watch_id, tender_id, sent_at) VALUES (?, ?, ?)",
                 (watch_id, tender_id, datetime.now(timezone.utc).isoformat(timespec="seconds")),
             )
+            self.conn.commit()
+
+    def get_cached_query(self, cache_key: str, ttl_seconds: float = 300.0) -> dict | None:
+        import time
+
+        row = self.conn.execute(
+            "SELECT payload, cached_at FROM query_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+        if not row:
+            return None
+        if (time.time() - float(row["cached_at"])) > ttl_seconds:
+            return None
+        try:
+            data = json.loads(row["payload"])
+            return data if isinstance(data, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+    def set_cached_query(self, cache_key: str, payload: dict) -> None:
+        import time
+
+        with self._lock:
+            self.conn.execute(
+                """INSERT INTO query_cache (cache_key, payload, cached_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET payload=excluded.payload, cached_at=excluded.cached_at""",
+                (cache_key, json.dumps(payload, ensure_ascii=False, default=str), time.time()),
+            )
+            self.conn.commit()
+
+    def clear_cached_queries(self) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM query_cache")
             self.conn.commit()
 
     @staticmethod

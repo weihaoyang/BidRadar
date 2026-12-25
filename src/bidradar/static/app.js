@@ -5,18 +5,18 @@
   const DEFAULT_WATCHES = [
     {
       name: "AI 与政务算力基建",
-      keywords: ["人工智能", "算力", "大模型", "信息化"],
+      keywords: ["人工智能", "算力", "大模型", "信息化", "Software"],
       regions: [],
       sources: [],
       exclude: ["废标", "终止公告"],
-      min_amount: 1000000,
+      min_amount: 0,
       enabled: true,
     },
     {
       name: "海外云合规与网络安全",
-      keywords: ["Cloud", "Cybersecurity", "AI", "网络安全"],
+      keywords: ["Cloud", "Cybersecurity", "AI", "Digital", "网络安全"],
       regions: [],
-      sources: ["ted", "sam", "cebpub", "gd"],
+      sources: ["ted", "worldbank", "cebpub", "gd"],
       exclude: ["废标"],
       min_amount: 0,
       enabled: true,
@@ -56,10 +56,12 @@
     const el = document.getElementById("toast");
     el.textContent = message;
     el.hidden = false;
+    const words = String(message || "").trim().split(/\s+/).filter(Boolean).length;
+    const dwellMs = Math.max(4000, words * 400 + 2000);
     clearTimeout(showToast._timer);
     showToast._timer = setTimeout(() => {
       el.hidden = true;
-    }, 2800);
+    }, dwellMs);
   }
 
   function formatAmount(amount, currency) {
@@ -75,17 +77,35 @@
   function originBadgeHtml(origin) {
     if (origin === "live") return '<span class="pill pill-live">实时</span>';
     if (origin === "cached") return '<span class="pill pill-cached">缓存</span>';
-    return '<span class="pill pill-fallback">回退</span>';
+    return '<span class="pill pill-muted">公开快照</span>';
   }
 
   function isSaved(id) {
     return state.saved.some((item) => item.id === id);
   }
 
+  function matchingWatches(item) {
+    const title = String(item.title || "");
+    const haystack = `${title} ${item.region || ""} ${item.buyer || ""} ${item.summary || ""} ${item.category || ""}`.toLowerCase();
+    return state.watches.filter((w) => {
+      if (!w.enabled) return false;
+      const exclude = w.exclude || [];
+      if (exclude.some((ex) => ex && title.includes(ex))) return false;
+      if (w.sources && w.sources.length && !w.sources.includes(item.source)) return false;
+      if (w.regions && w.regions.length) {
+        const regText = `${item.region || ""} ${item.buyer || ""} ${title}`.toLowerCase();
+        if (!w.regions.some((r) => r && regText.includes(String(r).toLowerCase()))) return false;
+      }
+      if (w.min_amount && Number(item.amount || 0) < Number(w.min_amount)) return false;
+      const kws = w.keywords || [];
+      return kws.some((k) => k && haystack.includes(String(k).toLowerCase()));
+    });
+  }
+
   function updateCounts() {
     document.getElementById("watch-count-badge").textContent = String(state.watches.length);
     document.getElementById("saved-count-badge").textContent = String(state.saved.length);
-    document.getElementById("kpi-local").textContent = `${state.watches.length} / ${state.saved.length}`;
+    document.getElementById("kpi-local").textContent = `${state.saved.length} / ${state.watches.length}`;
   }
 
   // ---- Tabs ----
@@ -116,7 +136,7 @@
     });
   }
 
-  // ---- Light dismiss fallback for <dialog closedby="any"> ----
+  // ---- Dialogs & Drawer ----
   function initDialogs() {
     const dialogs = Array.from(document.querySelectorAll("dialog"));
     dialogs.forEach((dialog) => {
@@ -142,35 +162,32 @@
     }
   }
 
-  // ---- Load Health & Sources ----
-  async function loadMeta() {
-    const [healthRes, srcRes] = await Promise.all([
-      fetch("/api/health").then((r) => r.json()),
-      fetch("/api/sources").then((r) => r.json()),
-    ]);
-
-    const envBox = document.getElementById("env-badges");
-    envBox.innerHTML = "";
-    const storageBadge =
-      healthRes.storage?.backend === "sqlite_tmp"
-        ? "SQLite (/tmp) + localStorage"
-        : "SQLite + localStorage";
-    const badges = [
-      healthRes.serverless ? "Vercel Serverless" : "Local FastAPI",
-      healthRes.optional_env?.SAM_API_KEY ? "SAM_API_KEY 已配置" : "SAM_API_KEY 未配置(自动回退)",
-      healthRes.optional_env?.SEARXNG_URL ? "SearXNG 已配置" : "SearXNG 可选未启用",
-      storageBadge,
-    ];
-    badges.forEach((text) => {
-      const span = document.createElement("span");
-      span.className = "pill pill-dark";
-      span.textContent = text;
-      envBox.appendChild(span);
-    });
-
-    state.sources = srcRes.sources || [];
-    state.selectedSources = new Set(state.sources.map((s) => s.id));
+  // ---- Load Sources ----
+  async function loadSources() {
+    const srcRes = await fetch("/api/sources").then((r) => r.json());
+    const allSources = srcRes.sources || [];
+    // Hide unconfigured optional connectors from default UI pills
+    state.sources = allSources.filter((s) => !s.optional || s.key_configured);
+    state.selectedSources = new Set(
+      state.sources.filter((s) => s.enabled !== false).map((s) => s.id)
+    );
+    if (!state.selectedSources.size && state.sources.length) {
+      state.selectedSources = new Set(state.sources.map((s) => s.id));
+    }
     renderSourcePills();
+  }
+
+  function updateFilterSummary() {
+    const hint = document.getElementById("filter-summary-hint");
+    if (!hint) return;
+    const daysEl = document.getElementById("days-select");
+    const daysText = daysEl?.selectedOptions?.[0]?.textContent || "最近 30 天";
+    const region = document.getElementById("region-input")?.value.trim();
+    const minAmt = Number(document.getElementById("min-amount-select")?.value || 0);
+    const parts = [daysText, `已选 ${state.selectedSources.size} 个公开信源`];
+    if (region) parts.push(`地区: ${region}`);
+    if (minAmt > 0) parts.push(`预算 ≥ ${Math.round(minAmt / 10000)} 万`);
+    hint.textContent = parts.join(" · ");
   }
 
   function renderSourcePills() {
@@ -183,7 +200,15 @@
       const active = state.selectedSources.has(src.id);
       btn.setAttribute("aria-pressed", active ? "true" : "false");
       btn.title = src.description || src.label;
-      btn.textContent = `${src.region === "Global" ? "🌍" : "🇨🇳"} ${src.id} · ${src.label}`;
+
+      const tag = document.createElement("span");
+      tag.className = "region-tag";
+      tag.textContent = src.region === "Global" ? "Global" : "CN";
+
+      const txt = document.createElement("span");
+      txt.textContent = `${src.id} · ${src.label}`;
+
+      btn.append(tag, txt);
       btn.addEventListener("click", () => {
         if (state.selectedSources.has(src.id)) {
           if (state.selectedSources.size > 1) state.selectedSources.delete(src.id);
@@ -191,9 +216,11 @@
           state.selectedSources.add(src.id);
         }
         renderSourcePills();
+        updateFilterSummary();
       });
       box.appendChild(btn);
     });
+    updateFilterSummary();
   }
 
   // ---- Search ----
@@ -212,7 +239,9 @@
 
   async function runSearch() {
     const btn = document.getElementById("search-btn");
+    const refreshBtn = document.getElementById("refresh-btn");
     btn.disabled = true;
+    refreshBtn.disabled = true;
     btn.textContent = "检索中…";
     try {
       const q = currentQueryParams();
@@ -228,34 +257,55 @@
       state.tenders = data.tenders || [];
       renderSearchResult(data);
     } catch (err) {
-      showToast(`检索失败: ${err.message}`);
+      showToast(`检索请求失败: ${err.message}`);
     } finally {
       btn.disabled = false;
+      refreshBtn.disabled = false;
       btn.textContent = "雷达搜索";
     }
   }
 
   function renderSearchResult(data) {
     const summary = data.summary || {};
+    const statuses = data.sources_status || [];
+    const onlineCount = summary.online_sources_count ?? statuses.filter((s) => s.online).length;
+    const totalSources = summary.total_sources_count ?? statuses.length;
+    const recent7d = summary.recent_7d_count ?? 0;
+
     document.getElementById("kpi-total").textContent = String(data.total ?? 0);
-    document.getElementById("kpi-live").textContent = String(summary.live_count ?? 0);
-    document.getElementById("kpi-fallback").textContent = String(summary.fallback_count ?? 0);
-    document.getElementById("elapsed-badge").textContent = `耗时 ${data.elapsed_ms ?? 0} ms`;
+    document.getElementById("kpi-online-sources").textContent = `${onlineCount} / ${totalSources}`;
+    document.getElementById("kpi-recent-7d").textContent = String(recent7d);
+    document.getElementById("elapsed-badge").textContent = `${data.elapsed_ms ?? 0} ms`;
+
+    const syncLabel = document.querySelector("#live-sync-badge span:last-child");
+    if (syncLabel) {
+      syncLabel.textContent = `${onlineCount} 个公开信源在线`;
+    }
 
     const banner = document.getElementById("status-banner");
     const info = summary.banner || {};
-    banner.className = `status-banner status-${info.level || "info"}`;
-    document.getElementById("status-title").textContent = info.title || "雷达检索完成";
+    banner.className = `status-banner status-${info.level === "live" ? "live" : "info"}`;
+    document.getElementById("status-title").textContent = info.title || "实时多源检索完成";
     document.getElementById("status-detail").textContent = info.detail || "";
 
     const healthBox = document.getElementById("source-health-list");
     healthBox.innerHTML = "";
-    (data.sources_status || []).forEach((s) => {
+    statuses.forEach((s) => {
       const chip = document.createElement("span");
-      chip.className = "health-chip";
-      const icon = s.status === "live" ? "● 实时" : s.status === "live_empty" ? "○ 在线" : "◐ 回退";
-      chip.textContent = `${s.id}: ${icon} (${s.live_count + s.fallback_count})`;
+      const isOnline = Boolean(s.online);
+      chip.className = isOnline ? "health-chip" : "health-chip health-chip-muted";
+
+      const dot = document.createElement("span");
+      dot.className = `dot ${isOnline ? "dot-online" : "dot-offline"}`;
+      dot.setAttribute("aria-hidden", "true");
+
+      const count = (s.live_count || 0) + (s.fallback_count || 0);
+      const text = document.createElement("span");
+      const statusLabel = s.display_status || (isOnline ? "在线" : "暂不可达");
+      text.textContent = count > 0 ? `${s.id} · ${statusLabel} (${count})` : `${s.id} · ${statusLabel}`;
+
       chip.title = s.message || "";
+      chip.append(dot, text);
       healthBox.appendChild(chip);
     });
 
@@ -266,7 +316,7 @@
     tbody.innerHTML = "";
     if (!items.length) {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td colspan="6" class="empty-cell">${isSavedView ? "暂无已收藏标讯，可在检索结果中点击「收藏」。" : "未找到匹配的标讯，请放宽关键词、时间窗口或金额过滤条件。"}</td>`;
+      tr.innerHTML = `<td colspan="6" class="empty-cell">${isSavedView ? "暂无已收藏标讯，可在检索结果中点击「收藏」。" : "当前筛选条件下未找到匹配标讯，请尝试调整关键词、地区或时间窗口。"}</td>`;
       tbody.appendChild(tr);
       return;
     }
@@ -275,6 +325,7 @@
       const tr = document.createElement("tr");
 
       const tdDate = document.createElement("td");
+      tdDate.className = "date-cell";
       tdDate.textContent = item.publish_date || "-";
 
       const tdSource = document.createElement("td");
@@ -289,11 +340,28 @@
       titleBtn.className = "tender-title-btn";
       titleBtn.textContent = item.title || "(无标题)";
       titleBtn.addEventListener("click", () => openDetail(item));
-      const sub = document.createElement("div");
-      sub.className = "tender-sub";
-      sub.textContent = [item.buyer, item.summary].filter(Boolean).join(" · ").slice(0, 120);
       tdTitle.appendChild(titleBtn);
-      tdTitle.appendChild(sub);
+
+      const subText = [item.buyer, item.summary].filter(Boolean).join(" · ").slice(0, 120);
+      if (subText) {
+        const sub = document.createElement("div");
+        sub.className = "tender-sub";
+        sub.textContent = subText;
+        tdTitle.appendChild(sub);
+      }
+
+      const matched = matchingWatches(item);
+      if (matched.length) {
+        const tags = document.createElement("div");
+        tags.className = "row-watch-tags";
+        matched.slice(0, 2).forEach((w) => {
+          const pill = document.createElement("span");
+          pill.className = "pill pill-watch";
+          pill.textContent = `命中: ${w.name}`;
+          tags.appendChild(pill);
+        });
+        tdTitle.appendChild(tags);
+      }
 
       const tdRegion = document.createElement("td");
       tdRegion.textContent = item.region || "-";
@@ -328,9 +396,7 @@
         saveBtn.addEventListener("click", () => toggleSave(item));
       }
 
-      tdActions.appendChild(detailBtn);
-      tdActions.appendChild(saveBtn);
-
+      tdActions.append(detailBtn, saveBtn);
       tr.append(tdDate, tdSource, tdTitle, tdRegion, tdAmount, tdActions);
       tbody.appendChild(tr);
     });
@@ -361,11 +427,11 @@
     }
   }
 
-  // ---- Detail Modal ----
+  // ---- Detail Drawer ----
   async function openDetail(item) {
     state.currentDetail = item;
     const dialog = document.getElementById("detail-dialog");
-    renderDetailModal(item);
+    renderDetailDrawer(item);
     dialog.showModal();
 
     if (!item.content && item.url) {
@@ -379,7 +445,7 @@
           const data = await res.json();
           if (data.tender && state.currentDetail?.id === item.id) {
             state.currentDetail = data.tender;
-            renderDetailModal(data.tender);
+            renderDetailDrawer(data.tender);
           }
         }
       } catch {
@@ -388,18 +454,18 @@
     }
   }
 
-  function renderDetailModal(item) {
+  function renderDetailDrawer(item) {
     document.getElementById("detail-dialog-title").textContent = item.title || "标讯详情";
     document.getElementById("detail-badges").innerHTML = `
       <span class="pill pill-muted">${escapeHtml(item.source_label || item.source || "")}</span>
       ${originBadgeHtml(item.origin)}
-      <span class="pill pill-muted">${escapeHtml(item.id || "")}</span>
+      <span class="pill pill-muted">${escapeHtml(item.external_id || item.id || "")}</span>
     `;
 
     const metaRows = [
       ["发布日期", item.publish_date || "-"],
       ["截止时间", item.deadline || "详见原公告"],
-      ["地区", item.region || "-"],
+      ["地区 / 国家", item.region || "-"],
       ["预算金额", formatAmount(item.amount, item.currency)],
       ["采购人 / 招标人", item.buyer || "详见正文"],
       ["代理机构", item.agency || "-"],
@@ -409,6 +475,19 @@
     metaEl.innerHTML = metaRows
       .map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`)
       .join("");
+
+    const matchedWrap = document.getElementById("detail-watch-matches-wrap");
+    const matchedBox = document.getElementById("detail-watch-matches");
+    const matched = matchingWatches(item);
+    if (matched.length) {
+      matchedWrap.hidden = false;
+      matchedBox.innerHTML = matched
+        .map((w) => `<span class="pill pill-watch">${escapeHtml(w.name)}</span>`)
+        .join("");
+    } else {
+      matchedWrap.hidden = true;
+      matchedBox.innerHTML = "";
+    }
 
     document.getElementById("detail-content").textContent =
       item.content || item.summary || "该上游公告列表暂未附带正文，可点击下方「前往原公告平台」查看原文。";
@@ -490,8 +569,8 @@
         </div>
         <div class="watch-meta">
           <div>关键词：${escapeHtml((w.keywords || []).join("、") || "-")}</div>
-          <div>地区：${escapeHtml((w.regions || []).join("、") || "不限")} · 来源：${escapeHtml((w.sources || []).join(", ") || "全部启用源")}</div>
-          <div>最低金额：${w.min_amount ? Number(w.min_amount).toLocaleString("zh-CN") : "不限"}</div>
+          <div>地区：${escapeHtml((w.regions || []).join("、") || "不限")} · 信源：${escapeHtml((w.sources || []).join(", ") || "全部启用信源")}</div>
+          <div>最低预算：${w.min_amount ? Number(w.min_amount).toLocaleString("zh-CN") : "不限"}</div>
         </div>
       `;
       const actions = document.createElement("div");
@@ -505,6 +584,7 @@
         state.watches[idx].enabled = !state.watches[idx].enabled;
         saveStorage(WATCHES_KEY, state.watches);
         renderWatches();
+        renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
       });
 
       const runOneBtn = document.createElement("button");
@@ -522,6 +602,7 @@
         saveStorage(WATCHES_KEY, state.watches);
         updateCounts();
         renderWatches();
+        renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
         if (removed?.name) {
           fetch(`/api/watches/${encodeURIComponent(removed.name)}`, { method: "DELETE" }).catch(() => {});
         }
@@ -582,7 +663,7 @@
         if (!(run.tenders || []).length) {
           const empty = document.createElement("p");
           empty.className = "muted-text";
-          empty.textContent = "该规则在当前窗口内暂无命中。";
+          empty.textContent = "该规则在当前时间窗口内暂无命中。";
           group.appendChild(empty);
         } else {
           group.appendChild(ul);
@@ -609,6 +690,10 @@
       runSearch();
     });
 
+    document.getElementById("refresh-btn").addEventListener("click", () => {
+      runSearch();
+    });
+
     document.querySelectorAll(".chip").forEach((chip) => {
       chip.addEventListener("click", () => {
         document.getElementById("kw-input").value = chip.dataset.kw || "";
@@ -627,6 +712,10 @@
     document.getElementById("src-global-btn").addEventListener("click", () => {
       state.selectedSources = new Set(state.sources.filter((s) => s.region === "Global").map((s) => s.id));
       renderSourcePills();
+    });
+    ["days-select", "region-input", "min-amount-select"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("change", updateFilterSummary);
+      document.getElementById(id)?.addEventListener("input", updateFilterSummary);
     });
 
     document.querySelectorAll(".export-btn").forEach((btn) => {
@@ -677,6 +766,7 @@
       saveStorage(WATCHES_KEY, state.watches);
       updateCounts();
       renderWatches();
+      renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
       watchDialog.close();
       fetch("/api/watches", {
         method: "POST",
@@ -700,9 +790,9 @@
     renderWatches();
     renderSavedTable();
     try {
-      await loadMeta();
+      await loadSources();
     } catch {
-      // Proceed even if meta fails
+      // Proceed even if sources fail
     }
     await runSearch();
   }

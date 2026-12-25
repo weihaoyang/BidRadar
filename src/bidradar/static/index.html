@@ -3,56 +3,86 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>BidRadar · 中国与海外公开招投标多源雷达</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Ctext x='32' y='42' text-anchor='middle' font-family='system-ui,sans-serif' font-size='28' font-weight='800' fill='%23ffffff'%3EBR%3C/text%3E%3C/svg%3E">
+  <title>BidRadar · 中国与全球公开招投标情报雷达</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f4c81'/%3E%3Ctext x='32' y='42' text-anchor='middle' font-family='system-ui,sans-serif' font-size='26' font-weight='800' fill='%23ffffff'%3EBR%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="container topbar-inner">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">BR</div>
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"></circle>
+            <circle cx="12" cy="12" r="4.5"></circle>
+            <path d="M12 12l6.2-6.2"></path>
+            <circle cx="12" cy="12" r="1.4" fill="currentColor"></circle>
+          </svg>
+        </div>
         <div>
-          <h1 class="brand-title">BidRadar 招投标雷达</h1>
-          <p class="brand-sub">中国 + 海外（EU TED / US SAM / 央企及省市公共资源）实时聚合 · 监控 · 无状态导出</p>
+          <h1 class="brand-title">BidRadar 招投标情报雷达</h1>
+          <p class="brand-sub">中国公共资源（广东 / 江苏 / 浙江 / 央企）+ 欧盟 EU TED &amp; 世界银行实时聚合</p>
         </div>
       </div>
-      <div class="topbar-meta" id="env-badges" aria-live="polite">
-        <span class="pill pill-muted">加载环境状态…</span>
+      <div class="topbar-actions">
+        <span class="status-pill-top" id="live-sync-badge" aria-live="polite">
+          <span class="dot dot-online" aria-hidden="true"></span>
+          <span>多源实时同步</span>
+        </span>
+        <button type="button" class="btn btn-topbar" id="refresh-btn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+            <polyline points="21 3 21 9 15 9"></polyline>
+          </svg>
+          <span>刷新标讯</span>
+        </button>
       </div>
     </div>
   </header>
 
   <main class="container main-shell">
-    <section class="kpi-strip" aria-label="实时雷达概览">
+    <section class="kpi-strip" aria-label="招投标实时概览">
       <article class="kpi-card">
         <span class="kpi-label">当前命中标讯</span>
         <strong class="kpi-value" id="kpi-total">—</strong>
       </article>
       <article class="kpi-card">
-        <span class="kpi-label">实时接口直出</span>
-        <strong class="kpi-value kpi-live" id="kpi-live">—</strong>
+        <span class="kpi-label">实时在线信源</span>
+        <strong class="kpi-value kpi-online" id="kpi-online-sources">—</strong>
       </article>
       <article class="kpi-card">
-        <span class="kpi-label">精选回退 / 缓存</span>
-        <strong class="kpi-value kpi-fallback" id="kpi-fallback">—</strong>
+        <span class="kpi-label">7 日新增机会</span>
+        <strong class="kpi-value kpi-accent" id="kpi-recent-7d">—</strong>
       </article>
       <article class="kpi-card">
-        <span class="kpi-label">本地监控规则 / 收藏</span>
+        <span class="kpi-label">已收藏 / 监控规则</span>
         <strong class="kpi-value" id="kpi-local">0 / 0</strong>
       </article>
     </section>
 
     <div class="tabs-shell">
-      <div class="tablist" role="tablist" aria-label="BidRadar 功能视图">
+      <div class="tablist" role="tablist" aria-label="BidRadar 工作台视图">
         <button type="button" role="tab" id="tab-radar" aria-selected="true" class="tab-btn">
-          标讯雷达检索
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"></circle>
+            <path d="m21 21-4.3-4.3"></path>
+          </svg>
+          <span>标讯雷达检索</span>
         </button>
         <button type="button" role="tab" id="tab-watches" aria-selected="false" class="tab-btn">
-          监控规则台 <span class="tab-count" id="watch-count-badge">0</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+          </svg>
+          <span>监控规则台</span>
+          <span class="tab-count" id="watch-count-badge">0</span>
         </button>
         <button type="button" role="tab" id="tab-saved" aria-selected="false" class="tab-btn">
-          已收藏标讯 <span class="tab-count" id="saved-count-badge">0</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"></path>
+          </svg>
+          <span>已收藏标讯</span>
+          <span class="tab-count" id="saved-count-badge">0</span>
         </button>
       </div>
 
@@ -61,15 +91,14 @@
         <form id="search-form" class="search-panel">
           <div class="search-row-primary">
             <div class="field field-grow">
-              <label for="kw-input">关键词检索（支持空格多词）</label>
-              <input id="kw-input" name="keyword" type="search" placeholder="输入关键词如：信息化、人工智能、网络安全、Cloud、AI（留空浏览精选全库）">
+              <label for="kw-input">关键词检索（支持中英文多词空格分隔）</label>
+              <input id="kw-input" name="keyword" type="search" placeholder="输入关键词如：信息化、人工智能、网络安全、Software、Infrastructure（留空查看最新全库）">
             </div>
-            <div class="field">
-              <label for="mode-select">检索模式</label>
+            <div class="field field-mode">
+              <label for="mode-select">检索策略</label>
               <select id="mode-select" name="mode">
-                <option value="auto" selected>自动（实时 5s + 回退合并）</option>
-                <option value="fallback">极速回退（免外部请求）</option>
-                <option value="live">仅实时上游接口</option>
+                <option value="auto" selected>智能聚合（实时多源）</option>
+                <option value="live">仅实时直连</option>
               </select>
             </div>
             <div class="field field-submit">
@@ -77,68 +106,76 @@
             </div>
           </div>
 
-          <div class="quick-chips" aria-label="常用关键词快捷筛选">
-            <span class="chips-label">快捷主题：</span>
-            <button type="button" class="chip" data-kw="">全部精选</button>
+          <div class="quick-chips" aria-label="常用业务主题">
+            <span class="chips-label">快捷主题</span>
+            <button type="button" class="chip" data-kw="">全部最新</button>
             <button type="button" class="chip" data-kw="信息化">信息化</button>
             <button type="button" class="chip" data-kw="人工智能">人工智能</button>
             <button type="button" class="chip" data-kw="网络安全">网络安全</button>
             <button type="button" class="chip" data-kw="数据中心">数据中心</button>
-            <button type="button" class="chip" data-kw="智慧城市">智慧城市</button>
-            <button type="button" class="chip" data-kw="Cloud AI">AI / Cloud（海外）</button>
+            <button type="button" class="chip" data-kw="software">Software（全球）</button>
+            <button type="button" class="chip" data-kw="energy">Energy（全球）</button>
           </div>
 
-          <div class="filters-grid">
-            <div class="field">
-              <label for="days-select">时间窗口</label>
-              <select id="days-select" name="days">
-                <option value="3">最近 3 天</option>
-                <option value="7">最近 7 天</option>
-                <option value="30" selected>最近 30 天</option>
-                <option value="90">最近 90 天</option>
-                <option value="365">最近 1 年</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="region-input">地区过滤</label>
-              <input id="region-input" name="region" type="text" placeholder="如：广东 / 北京 / 江苏 / DEU">
-            </div>
-            <div class="field">
-              <label for="min-amount-select">最低预算</label>
-              <select id="min-amount-select" name="min_amount">
-                <option value="0">不限金额</option>
-                <option value="1000000">100 万以上</option>
-                <option value="5000000">500 万以上</option>
-                <option value="10000000">1000 万以上</option>
-                <option value="20000000">2000 万以上</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="since-input">发布起始日</label>
-              <input id="since-input" name="since" type="date">
-            </div>
-            <div class="field">
-              <label for="until-input">发布截止日</label>
-              <input id="until-input" name="until" type="date">
-            </div>
-          </div>
+          <details class="advanced-filters">
+            <summary class="advanced-summary">
+              <span>高级筛选与信源选择</span>
+              <span class="advanced-hint" id="filter-summary-hint">最近 30 天 · 已选全部公开信源</span>
+            </summary>
+            <div class="advanced-body">
+              <div class="filters-grid">
+                <div class="field">
+                  <label for="days-select">时间窗口</label>
+                  <select id="days-select" name="days">
+                    <option value="3">最近 3 天</option>
+                    <option value="7">最近 7 天</option>
+                    <option value="30" selected>最近 30 天</option>
+                    <option value="90">最近 90 天</option>
+                    <option value="365">最近 1 年</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="region-input">地区过滤</label>
+                  <input id="region-input" name="region" type="text" placeholder="如：广东 / 北京 / DEU / Jordan">
+                </div>
+                <div class="field">
+                  <label for="min-amount-select">最低预算</label>
+                  <select id="min-amount-select" name="min_amount">
+                    <option value="0">不限金额</option>
+                    <option value="1000000">100 万以上</option>
+                    <option value="5000000">500 万以上</option>
+                    <option value="10000000">1000 万以上</option>
+                    <option value="20000000">2000 万以上</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="since-input">发布起始日</label>
+                  <input id="since-input" name="since" type="date">
+                </div>
+                <div class="field">
+                  <label for="until-input">发布截止日</label>
+                  <input id="until-input" name="until" type="date">
+                </div>
+              </div>
 
-          <div class="source-bar">
-            <div class="source-bar-head">
-              <span class="chips-label">数据源选择：</span>
-              <button type="button" class="link-btn" id="src-all-btn">全选</button>
-              <button type="button" class="link-btn" id="src-cn-btn">仅中国</button>
-              <button type="button" class="link-btn" id="src-global-btn">仅海外</button>
+              <div class="source-bar">
+                <div class="source-bar-head">
+                  <span class="chips-label">公开信源</span>
+                  <button type="button" class="link-btn" id="src-all-btn">全选</button>
+                  <button type="button" class="link-btn" id="src-cn-btn">仅中国</button>
+                  <button type="button" class="link-btn" id="src-global-btn">仅海外</button>
+                </div>
+                <div id="source-pills" class="source-pills" role="group" aria-label="公开信源筛选"></div>
+              </div>
             </div>
-            <div id="source-pills" class="source-pills" role="group" aria-label="数据源筛选"></div>
-          </div>
+          </details>
         </form>
 
-        <!-- Status Banner -->
+        <!-- Calm Source Status Strip -->
         <div id="status-banner" class="status-banner status-info" role="status" aria-live="polite">
           <div class="status-main">
-            <strong id="status-title">正在初始化 BidRadar…</strong>
-            <p id="status-detail">正在加载中国与海外公开招投标数据源…</p>
+            <strong id="status-title">正在同步全球公开招投标数据源…</strong>
+            <p id="status-detail">正在并发检索欧盟 EU TED、世界银行及中国公开招投标平台…</p>
           </div>
           <div id="source-health-list" class="source-health-list"></div>
         </div>
@@ -149,8 +186,8 @@
             <span id="results-table-caption" class="toolbar-caption">标讯检索结果</span>
             <span id="elapsed-badge" class="pill pill-muted"></span>
           </div>
-          <div class="toolbar-actions" role="group" aria-label="无状态导出">
-            <span class="chips-label">无状态导出：</span>
+          <div class="toolbar-actions" role="group" aria-label="导出数据">
+            <span class="chips-label">导出结果</span>
             <button type="button" class="btn btn-sm btn-outline export-btn" data-fmt="csv">CSV</button>
             <button type="button" class="btn btn-sm btn-outline export-btn" data-fmt="json">JSON</button>
             <button type="button" class="btn btn-sm btn-outline export-btn" data-fmt="jsonl">JSONL</button>
@@ -164,15 +201,15 @@
             <thead>
               <tr>
                 <th>发布日期</th>
-                <th>来源与状态</th>
-                <th>标讯标题与采购人</th>
-                <th>地区</th>
+                <th>信源与分类</th>
+                <th>标讯标题与采购方</th>
+                <th>地区 / 国家</th>
                 <th>预算金额</th>
                 <th>操作</th>
               </tr>
             </thead>
             <tbody id="tenders-tbody">
-              <tr><td colspan="6" class="empty-cell">加载中…</td></tr>
+              <tr><td colspan="6" class="empty-cell">正在获取最新标讯…</td></tr>
             </tbody>
           </table>
         </div>
@@ -182,8 +219,8 @@
       <section role="tabpanel" id="panel-watches" aria-labelledby="tab-watches" class="tab-panel" hidden>
         <div class="panel-header">
           <div>
-            <h2>监控规则台（浏览器持久化 + 跨源无状态扫描）</h2>
-            <p class="muted-text">规则默认保存在浏览器 localStorage（并同步至服务端热缓存），点击「立即扫描命中」即可跨中国+海外数据源实时匹配。</p>
+            <h2>监控规则台</h2>
+            <p class="muted-text">设置关键词、地区、信源与最低预算规则。命中标讯会在主列表中自动高亮提示，也可一键跨源实时扫描。</p>
           </div>
           <div class="panel-actions">
             <button type="button" class="btn btn-outline" id="new-watch-btn">+ 新建监控规则</button>
@@ -205,11 +242,12 @@
       <section role="tabpanel" id="panel-saved" aria-labelledby="tab-saved" class="tab-panel" hidden>
         <div class="panel-header">
           <div>
-            <h2>已收藏标讯（浏览器 localStorage 持久化）</h2>
-            <p class="muted-text">支持随时离线查看详情或一键无状态导出为 CSV / JSON / JSONL / Excel。</p>
+            <h2>已收藏标讯</h2>
+            <p class="muted-text">收藏的招标公告会持久保存于本地浏览器，支持随时查看详情与批量导出 CSV / Excel。</p>
           </div>
           <div class="panel-actions">
             <button type="button" class="btn btn-sm btn-outline saved-export-btn" data-fmt="csv">导出 CSV</button>
+            <button type="button" class="btn btn-sm btn-outline saved-export-btn" data-fmt="json">导出 JSON</button>
             <button type="button" class="btn btn-sm btn-outline saved-export-btn" data-fmt="xlsx">导出 Excel</button>
             <button type="button" class="btn btn-sm btn-danger-outline" id="clear-saved-btn">清空收藏</button>
           </div>
@@ -219,9 +257,9 @@
             <thead>
               <tr>
                 <th>发布日期</th>
-                <th>来源</th>
-                <th>标讯标题与采购人</th>
-                <th>地区</th>
+                <th>信源与分类</th>
+                <th>标讯标题与采购方</th>
+                <th>地区 / 国家</th>
                 <th>预算金额</th>
                 <th>操作</th>
               </tr>
@@ -233,26 +271,30 @@
     </div>
   </main>
 
-  <!-- Native Modal Dialog: Tender Detail -->
-  <dialog id="detail-dialog" closedby="any" aria-labelledby="detail-dialog-title">
-    <div class="dialog-shell">
+  <!-- Slide-Over Detail Drawer -->
+  <dialog id="detail-dialog" class="detail-drawer" closedby="any" aria-labelledby="detail-dialog-title">
+    <div class="dialog-shell drawer-shell">
       <header class="dialog-header">
-        <div>
+        <div class="dialog-header-main">
           <div class="dialog-badges" id="detail-badges"></div>
-          <h1 id="detail-dialog-title" class="dialog-title">标讯详情</h1>
+          <h2 id="detail-dialog-title" class="dialog-title">标讯详情</h2>
         </div>
         <form method="dialog">
-          <button type="submit" value="close" class="btn btn-sm btn-outline" autofocus aria-label="关闭详情弹窗">关闭</button>
+          <button type="submit" value="close" class="btn btn-sm btn-outline" autofocus aria-label="关闭详情抽屉">关闭</button>
         </form>
       </header>
       <div class="dialog-body" id="detail-body">
         <dl class="detail-meta" id="detail-meta"></dl>
+        <div class="detail-section" id="detail-watch-matches-wrap" hidden>
+          <h3>命中的监控规则</h3>
+          <div id="detail-watch-matches" class="watch-match-pills"></div>
+        </div>
         <div class="detail-section">
-          <h2>公告正文 / 摘要</h2>
+          <h3>公告正文 / 摘要</h3>
           <pre class="detail-content" id="detail-content"></pre>
         </div>
         <div class="detail-section" id="detail-attachments-wrap" hidden>
-          <h2>相关附件</h2>
+          <h3>相关附件</h3>
           <ul class="attachment-list" id="detail-attachments"></ul>
         </div>
       </div>
@@ -268,7 +310,7 @@
   <dialog id="watch-dialog" closedby="any" aria-labelledby="watch-dialog-title">
     <div class="dialog-shell dialog-shell-sm">
       <header class="dialog-header">
-        <h1 id="watch-dialog-title" class="dialog-title">新建监控规则</h1>
+        <h2 id="watch-dialog-title" class="dialog-title">新建监控规则</h2>
         <form method="dialog">
           <button type="submit" value="cancel" class="btn btn-sm btn-outline" aria-label="关闭弹窗">取消</button>
         </form>
@@ -284,18 +326,18 @@
         </div>
         <div class="field">
           <label for="w-regions">限定地区（逗号分隔，留空不限）</label>
-          <input id="w-regions" name="regions" placeholder="例如：广东, 深圳, 浙江">
+          <input id="w-regions" name="regions" placeholder="例如：广东, 深圳, 浙江, DEU">
         </div>
         <div class="field">
-          <label for="w-sources">限定数据源（逗号分隔，留空为全部启用源）</label>
-          <input id="w-sources" name="sources" placeholder="例如：cebpub, ggzy, gd, ted">
+          <label for="w-sources">限定信源（逗号分隔，留空为全部启用信源）</label>
+          <input id="w-sources" name="sources" placeholder="例如：ted, worldbank, cebpub, ggzy, gd">
         </div>
         <div class="field">
           <label for="w-exclude">排除词（逗号分隔）</label>
           <input id="w-exclude" name="exclude" value="废标, 终止公告">
         </div>
         <div class="field">
-          <label for="w-min-amount">最低金额（元/对应币种）</label>
+          <label for="w-min-amount">最低预算（元/对应币种）</label>
           <input id="w-min-amount" name="min_amount" type="number" min="0" step="10000" value="0">
         </div>
         <div class="dialog-footer">

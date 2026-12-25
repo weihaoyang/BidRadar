@@ -13,10 +13,22 @@ from api.index import app as vercel_app
 from bidradar.cli import app as cli_app
 from bidradar.engine import Engine
 from bidradar.models import Tender
+from bidradar.web import clear_search_cache
+
+FORBIDDEN_UI_STRINGS = (
+    "Vercel Serverless",
+    "SAM_API_KEY 未配置",
+    "SearXNG 可选未启用",
+    "SQLite (/tmp)",
+    "极速回退（免外部请求）",
+    "精选回退模式（免密钥开箱可用）",
+    "实时接口直出",
+)
 
 
 @pytest.fixture()
 def client(monkeypatch, tmp_path):
+    clear_search_cache()
     monkeypatch.setenv("BIDRADAR_DB", str(tmp_path / "web_test.db"))
     monkeypatch.delenv("SAM_API_KEY", raising=False)
     monkeypatch.delenv("SEARXNG_URL", raising=False)
@@ -42,6 +54,10 @@ def test_static_ui_and_health(client):
     js = client.get("/static/app.js")
     assert js.status_code == 200
     assert "Postgres" not in js.text
+    for forbidden in FORBIDDEN_UI_STRINGS:
+        assert forbidden not in res.text
+        assert forbidden not in js.text
+        assert forbidden not in css.text
 
     health = client.get("/api/health")
     assert health.status_code == 200
@@ -72,8 +88,12 @@ def test_sources_endpoint(client):
     res = client.get("/api/sources")
     assert res.status_code == 200
     sources = {item["id"]: item for item in res.json()["sources"]}
-    for expected in ("cebpub", "ggzy", "gd", "js", "zj", "ccgp", "ted", "sam", "searxng"):
+    for expected in ("cebpub", "ggzy", "gd", "js", "zj", "ccgp", "ted", "worldbank", "sam", "searxng"):
         assert expected in sources
+    assert sources["worldbank"]["optional"] is False
+    assert sources["worldbank"]["key_configured"] is True
+    assert sources["sam"]["optional"] is True
+    assert sources["sam"]["key_configured"] is False
 
 
 def test_search_fallback_mode_and_filters(client):
@@ -97,12 +117,15 @@ def test_search_fallback_mode_and_filters(client):
     assert all((i["amount"] or 0) >= 10_000_000 for i in items)
 
 
-def test_search_auto_merges_live_and_fallback(client, monkeypatch):
+def test_search_auto_queries_live_even_on_empty_keyword(client, monkeypatch):
+    calls = []
+
     def fake_search(self, keyword, days=7, sources=None, limit=50, apply_config_filters=True, timeout=None, fast=False):
+        calls.append({"keyword": keyword, "sources": sources})
         live_hit = Tender(
             source="ted",
             external_id="LIVE-TED-999",
-            title=f"Live {keyword} Digital Procurement",
+            title=f"Live {keyword or 'EU'} Digital Procurement",
             publish_date=date.today().isoformat(),
             region="DEU",
             buyer="EU Commission",
@@ -110,25 +133,52 @@ def test_search_auto_merges_live_and_fallback(client, monkeypatch):
             amount=3_100_000.0,
             url="https://ted.europa.eu/en/notice/LIVE-TED-999",
         )
-        warnings = [{"source": "cebpub", "error": "模拟上游限流"}]
-        return [live_hit], warnings
+        wb_hit = Tender(
+            source="worldbank",
+            external_id="OP00999",
+            title="World Bank Grid Modernization",
+            publish_date=date.today().isoformat(),
+            region="Jordan",
+            buyer="Ministry of Energy",
+            currency="USD",
+            url="https://projects.worldbank.org/en/projects-operations/procurement-detail/OP00999",
+        )
+        warnings = [{"source": "cebpub", "error": "上游超时"}]
+        return [live_hit, wb_hit], warnings
 
     monkeypatch.setattr(Engine, "search", fake_search)
 
+    # Empty keyword default load MUST execute live search and hide unconfigured sam/searxng
+    default_res = client.get("/api/search", params={"mode": "auto", "keyword": "", "days": 30})
+    assert default_res.status_code == 200
+    assert len(calls) == 1
+    assert calls[0]["keyword"] == ""
+    assert "sam" not in calls[0]["sources"]
+    assert "searxng" not in calls[0]["sources"]
+    assert "worldbank" in calls[0]["sources"]
+    default_data = default_res.json()
+    assert default_data["summary"]["live_count"] == 2
+    assert default_data["summary"]["online_sources_count"] >= 2
+    assert default_data["summary"]["recent_7d_count"] == 2
+    for forbidden in FORBIDDEN_UI_STRINGS:
+        assert forbidden not in json.dumps(default_data, ensure_ascii=False)
+
+    # Explicit source list preserves calm status reporting
     res = client.get(
         "/api/search",
         params={"mode": "auto", "keyword": "Cloud", "sources": "ted,cebpub,sam", "days": 30},
     )
     assert res.status_code == 200
     data = res.json()
-    assert data["summary"]["live_count"] == 1
-    assert data["summary"]["fallback_count"] >= 1
+    assert data["summary"]["live_count"] >= 1
     origins = {t["id"]: t["origin"] for t in data["tenders"]}
     assert origins["ted:LIVE-TED-999"] == "live"
     statuses = {s["id"]: s for s in data["sources_status"]}
     assert statuses["ted"]["status"] == "live"
-    assert statuses["cebpub"]["status"] == "fallback"
-    assert "SAM_API_KEY" in statuses["sam"]["message"]
+    assert statuses["ted"]["display_status"] == "在线"
+    assert statuses["cebpub"]["status"] == "unreachable"
+    assert statuses["cebpub"]["display_status"] == "暂不可达"
+    assert statuses["sam"]["online"] is False
 
 
 def test_tender_detail_and_not_found(client):

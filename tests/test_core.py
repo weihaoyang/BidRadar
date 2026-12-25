@@ -10,9 +10,12 @@ from openpyxl import load_workbook
 
 from bidradar.config import db_path, load_config, sites_dir
 from bidradar.db import Store
+from bidradar.engine import Engine
 from bidradar.exporters import export_bytes
 from bidradar.fallback import build_curated_tenders, get_curated_by_id, search_curated
 from bidradar.models import Tender
+from bidradar.sources.ted import TedSource
+from bidradar.sources.worldbank import WorldBankSource
 from bidradar.textutil import clean_text, contains_any, flatten, parse_amount, parse_date
 
 
@@ -151,3 +154,103 @@ def test_stateless_exporters_all_formats():
 
     with pytest.raises(ValueError):
         export_bytes(sample_rows, "xml")
+
+
+def test_ted_empty_keyword_query_and_worldbank_parsing(monkeypatch):
+    captured = {}
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_post(self, url, **kwargs):
+        captured["ted_body"] = kwargs.get("json")
+        return FakeResp(
+            {
+                "notices": [
+                    {
+                        "publication-number": "888001-2026",
+                        "notice-title": {"eng": "EU Cloud Security Tender"},
+                        "buyer-name": {"eng": ["European Agency"]},
+                        "publication-date": date.today().isoformat(),
+                        "buyer-country": ["DEU"],
+                        "classification-cpv": ["72000000"],
+                        "links": {"html": {"ENG": "https://ted.europa.eu/en/notice/-/detail/888001-2026"}},
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(TedSource, "post", fake_post)
+    ted = TedSource()
+    try:
+        items = ted.search(keyword="", days=7, limit=10)
+        assert len(items) == 1
+        assert items[0].external_id == "888001-2026"
+        assert 'FT~""' not in captured["ted_body"]["query"]
+        assert captured["ted_body"]["query"].startswith("PD>=")
+
+        items_kw = ted.search(keyword="Cloud", days=7, limit=10)
+        assert len(items_kw) == 1
+        assert 'FT~"Cloud" AND PD>=' in captured["ted_body"]["query"]
+    finally:
+        ted.close()
+
+    def fake_get(self, url, **kwargs):
+        captured["wb_params"] = kwargs.get("params")
+        return FakeResp(
+            {
+                "procnotices": [
+                    {
+                        "id": "OP00999111",
+                        "bid_description": "National Digital Identity Platform Upgrade",
+                        "project_name": "Digital Acceleration Project",
+                        "notice_type": "Invitation for Bids",
+                        "procurement_method_name": "Request for Bids",
+                        "project_ctry_name": "Rwanda",
+                        "contact_organization": "RISA",
+                        "submission_date": date.today().isoformat() + "T00:00:00Z",
+                        "submission_deadline_date": (date.today() + timedelta(days=20)).isoformat() + "T00:00:00Z",
+                        "notice_text": "<p>Scope: PKI and software platform.</p>",
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(WorldBankSource, "get", fake_get)
+    wb = WorldBankSource()
+    try:
+        wb_items = wb.search(keyword="", days=30, limit=15)
+        assert len(wb_items) == 1
+        assert wb_items[0].source == "worldbank"
+        assert wb_items[0].region == "Rwanda"
+        assert "qterm" not in captured["wb_params"]
+
+        wb_kw = wb.search(keyword="software", days=30, limit=15)
+        assert len(wb_kw) == 1
+        assert captured["wb_params"]["qterm"] == "software"
+    finally:
+        wb.close()
+
+    engine = Engine()
+    try:
+        assert "worldbank" in engine.enabled_sources()
+        assert "worldbank" in engine.source_labels()
+    finally:
+        engine.close()
+
+
+def test_store_query_cache_ttl(tmp_path):
+    store = Store(tmp_path / "cache.db")
+    try:
+        store.set_cached_query("k1", {"items": [{"id": "ted:1"}], "warnings": {}})
+        hit = store.get_cached_query("k1", ttl_seconds=300)
+        assert hit is not None
+        assert hit["items"][0]["id"] == "ted:1"
+        expired = store.get_cached_query("k1", ttl_seconds=-1)
+        assert expired is None
+    finally:
+        store.close()

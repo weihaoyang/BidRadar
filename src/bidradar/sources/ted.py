@@ -33,10 +33,15 @@ class TedSource(BaseSource):
         limit: int = 50,
         scope: str = "ACTIVE",
     ) -> list[Tender]:
-        escaped = keyword.replace('"', '\\"')
+        cleaned_kw = (keyword or "").strip()
         start = (date.today() - timedelta(days=max(days, 0))).strftime("%Y%m%d")
+        if cleaned_kw:
+            escaped = cleaned_kw.replace('"', '\\"')
+            query = f'FT~"{escaped}" AND PD>={start} SORT BY PD DESC'
+        else:
+            query = f"PD>={start} SORT BY PD DESC"
         body = {
-            "query": f'FT~"{escaped}" AND PD>={start}',
+            "query": query,
             "fields": FIELDS,
             "page": 1,
             "limit": min(max(limit, 1), 50),

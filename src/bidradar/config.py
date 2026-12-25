@@ -15,6 +15,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ggzy": True,
         "ccgp": False,
         "ted": True,
+        "worldbank": True,
         "sam": False,
         "searxng": False,
         "gd": True,
