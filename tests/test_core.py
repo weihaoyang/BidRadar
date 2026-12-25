@@ -254,3 +254,65 @@ def test_store_query_cache_ttl(tmp_path):
         assert expired is None
     finally:
         store.close()
+
+
+def test_engine_fast_timeout_does_not_close_active_source_client(tmp_path):
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    events = {"closed_while_running": False, "closed_after_finish": False}
+
+    class SlowSource:
+        def __init__(self):
+            self.running = False
+
+        def search(self, keyword: str, days: int = 7, limit: int = 50):
+            self.running = True
+            started.set()
+            release.wait(timeout=2.0)
+            self.running = False
+            return []
+
+        def close(self):
+            if self.running:
+                events["closed_while_running"] = True
+            events["closed_after_finish"] = True
+            finished.set()
+
+    slow = SlowSource()
+    cfg = load_config()
+    store = Store(tmp_path / "timeout_test.db")
+    engine = Engine(config=cfg, store=store)
+    orig_get_source = engine.get_source
+
+    def fake_get_source(name: str, **kwargs):
+        if name == "ted":
+            return slow
+        return orig_get_source(name, **kwargs)
+
+    engine.get_source = fake_get_source  # type: ignore[method-assign]
+    try:
+        results, warnings = engine.search(
+            keyword="cloud",
+            days=7,
+            sources=["ted"],
+            limit=5,
+            timeout=0.05,
+            fast=True,
+        )
+        assert results == []
+        assert any(w["source"] == "ted" for w in warnings)
+        assert started.wait(timeout=1.0)
+        assert events["closed_while_running"] is False
+        assert events["closed_after_finish"] is False
+
+        release.set()
+        assert finished.wait(timeout=2.0)
+        assert events["closed_while_running"] is False
+        assert events["closed_after_finish"] is True
+    finally:
+        release.set()
+        engine.close()
+        store.close()

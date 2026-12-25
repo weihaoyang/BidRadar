@@ -103,49 +103,57 @@ class Engine:
         per_source = max(10, limit // max(len(names), 1) + 5)
         results: list[Tender] = []
         warnings: list[dict] = []
-        ephemeral_sources: list[Any] = []
-        if fast or timeout is not None:
+        is_ephemeral = bool(fast or timeout is not None)
+        if is_ephemeral:
             src_timeout = float(timeout or 3.5)
-            source_objects = []
-            for name in names:
-                src = self.get_source(name, timeout=src_timeout, min_interval=0.05, retries=1, backoff=0.05)
-                ephemeral_sources.append(src)
-                source_objects.append((name, src))
+            source_objects = [
+                (name, self.get_source(name, timeout=src_timeout, min_interval=0.05, retries=1, backoff=0.05))
+                for name in names
+            ]
         else:
             source_objects = [(name, self.get_source(name)) for name in names]
+
+        def _run_source(src: Any) -> list[Tender]:
+            try:
+                return src.search(keyword=keyword, days=days, limit=per_source)
+            finally:
+                if is_ephemeral:
+                    try:
+                        src.close()
+                    except Exception:
+                        pass
 
         pool = ThreadPoolExecutor(max_workers=min(8, max(len(source_objects), 1)))
         try:
             futures = {
-                pool.submit(source.search, keyword=keyword, days=days, limit=per_source): name
+                pool.submit(_run_source, source): (name, source)
                 for name, source in source_objects
             }
-            if fast or timeout is not None:
+            if is_ephemeral:
                 done, not_done = wait(futures.keys(), timeout=float(timeout or 5.0))
                 for future in done:
-                    name = futures[future]
+                    name, _src = futures[future]
                     try:
                         results.extend(future.result())
                     except Exception as exc:
                         warnings.append({"source": name, "error": str(exc)})
                 for future in not_done:
-                    name = futures[future]
-                    future.cancel()
+                    name, src = futures[future]
+                    if future.cancel():
+                        try:
+                            src.close()
+                        except Exception:
+                            pass
                     warnings.append({"source": name, "error": f"请求超时 ({timeout or 5.0}s)"})
             else:
                 for future in as_completed(futures):
-                    name = futures[future]
+                    name, _src = futures[future]
                     try:
                         results.extend(future.result())
                     except Exception as exc:  # 单个源失败不影响其它源
                         warnings.append({"source": name, "error": str(exc)})
         finally:
-            pool.shutdown(wait=not (fast or timeout is not None), cancel_futures=True)
-            for src in ephemeral_sources:
-                try:
-                    src.close()
-                except Exception:
-                    pass
+            pool.shutdown(wait=not is_ephemeral, cancel_futures=True)
 
         if apply_config_filters:
             exclude = (self.config.get("filters") or {}).get("exclude") or []

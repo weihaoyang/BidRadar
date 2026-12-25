@@ -287,3 +287,45 @@ def test_cli_and_mcp_entrypoints_remain_working(monkeypatch, tmp_path):
     import bidradar.mcp_server as mcp_server
 
     assert mcp_server.mcp is not None
+
+
+def test_app_js_url_sanitization_and_search_abort_guards(client):
+    js_res = client.get("/static/app.js")
+    assert js_res.status_code == 200
+    js = js_res.text
+
+    # P1: URL scheme validation and safe DOM construction for links/attachments
+    assert "function safeHttpUrl(" in js
+    assert 'parsed.protocol === "http:" || parsed.protocol === "https:"' in js
+    assert '<a href="${escapeHtml(a.url)}' not in js
+    assert "link.removeAttribute(\"href\")" in js
+
+    # P2: AbortController + sequence guard against out-of-order search races
+    assert "new AbortController()" in js
+    assert "activeSearchController.abort()" in js
+    assert "signal: controller.signal" in js
+    assert "seq !== searchSeq" in js
+
+    # Evaluate safeHttpUrl directly via Node if available on PATH
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        start = js.index("function safeHttpUrl(")
+        end = js.index("\n  function formatAmount(", start)
+        fn_src = js[start:end]
+        probe = (
+            "globalThis.window = { location: { origin: 'https://bidradar.test' } };\n"
+            + fn_src
+            + "\nconst assert = require('assert');\n"
+            + "assert.strictEqual(safeHttpUrl('javascript:alert(1)'), null);\n"
+            + "assert.strictEqual(safeHttpUrl('JAVASCRIPT:alert(1)'), null);\n"
+            + "assert.strictEqual(safeHttpUrl('data:text/html,<script>alert(1)</script>'), null);\n"
+            + "assert.strictEqual(safeHttpUrl('vbscript:msgbox(1)'), null);\n"
+            + "assert.strictEqual(safeHttpUrl('https://ted.europa.eu/en/notice/1'), 'https://ted.europa.eu/en/notice/1');\n"
+            + "assert.strictEqual(safeHttpUrl('http://example.com/a?x=1'), 'http://example.com/a?x=1');\n"
+            + "console.log('OK');\n"
+        )
+        proc = subprocess.run([node_bin, "-e", probe], capture_output=True, text=True, check=True)
+        assert "OK" in proc.stdout

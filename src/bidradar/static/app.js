@@ -32,6 +32,23 @@
     saved: loadStorage(SAVED_KEY, []),
     lastWatchHits: [],
   };
+  let activeSearchController = null;
+  let searchSeq = 0;
+
+  function safeHttpUrl(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed, window.location.origin);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.href;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
 
   function loadStorage(key, fallback) {
     try {
@@ -238,6 +255,13 @@
   }
 
   async function runSearch() {
+    if (activeSearchController) {
+      activeSearchController.abort();
+    }
+    const controller = new AbortController();
+    activeSearchController = controller;
+    const seq = ++searchSeq;
+
     const btn = document.getElementById("search-btn");
     const refreshBtn = document.getElementById("refresh-btn");
     btn.disabled = true;
@@ -251,17 +275,26 @@
           params.set(k, String(v));
         }
       });
-      const res = await fetch(`/api/search?${params.toString()}`);
+      const res = await fetch(`/api/search?${params.toString()}`, {
+        signal: controller.signal,
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (seq !== searchSeq) return;
       state.tenders = data.tenders || [];
       renderSearchResult(data);
     } catch (err) {
+      if (err?.name === "AbortError" || seq !== searchSeq) return;
       showToast(`检索请求失败: ${err.message}`);
     } finally {
-      btn.disabled = false;
-      refreshBtn.disabled = false;
-      btn.textContent = "雷达搜索";
+      if (seq === searchSeq) {
+        if (activeSearchController === controller) {
+          activeSearchController = null;
+        }
+        btn.disabled = false;
+        refreshBtn.disabled = false;
+        btn.textContent = "雷达搜索";
+      }
     }
   }
 
@@ -434,7 +467,7 @@
     renderDetailDrawer(item);
     dialog.showModal();
 
-    if (!item.content && item.url) {
+    if (!item.content && safeHttpUrl(item.url)) {
       try {
         const res = await fetch("/api/detail", {
           method: "POST",
@@ -495,26 +528,36 @@
     const attWrap = document.getElementById("detail-attachments-wrap");
     const attList = document.getElementById("detail-attachments");
     const atts = item.attachments || [];
+    attList.innerHTML = "";
     if (atts.length) {
       attWrap.hidden = false;
-      attList.innerHTML = atts
-        .map((a) => {
-          const label = escapeHtml(a.name || a.url || "附件");
-          return a.url
-            ? `<li><a href="${escapeHtml(a.url)}" target="_blank" rel="noopener noreferrer">${label}</a></li>`
-            : `<li>${label}</li>`;
-        })
-        .join("");
+      atts.forEach((a) => {
+        const li = document.createElement("li");
+        const label = String(a?.name || a?.url || "附件");
+        const safeAttUrl = safeHttpUrl(a?.url);
+        if (safeAttUrl) {
+          const anchor = document.createElement("a");
+          anchor.href = safeAttUrl;
+          anchor.target = "_blank";
+          anchor.rel = "noopener noreferrer";
+          anchor.textContent = label;
+          li.appendChild(anchor);
+        } else {
+          li.textContent = label;
+        }
+        attList.appendChild(li);
+      });
     } else {
       attWrap.hidden = true;
-      attList.innerHTML = "";
     }
 
     const link = document.getElementById("detail-external-link");
-    if (item.url) {
-      link.href = item.url;
+    const safeItemUrl = safeHttpUrl(item.url);
+    if (safeItemUrl) {
+      link.href = safeItemUrl;
       link.hidden = false;
     } else {
+      link.removeAttribute("href");
       link.hidden = true;
     }
 
