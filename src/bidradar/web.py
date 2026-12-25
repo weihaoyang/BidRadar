@@ -515,19 +515,28 @@ def create_app() -> FastAPI:
     def health() -> dict[str, Any]:
         config = load_config()
         resolved_db = db_path(config)
+        storage_backend = (
+            "sqlite_memory"
+            if str(resolved_db) == ":memory:"
+            else (
+                "sqlite_tmp"
+                if is_serverless() or str(resolved_db).replace("\\", "/").startswith("/tmp")
+                else "sqlite_local"
+            )
+        )
         return {
             "status": "ok",
             "version": __version__,
             "serverless": is_serverless(),
             "storage": {
+                "backend": storage_backend,
                 "sqlite_path": str(resolved_db),
-                "postgres_configured": bool(os.getenv("POSTGRES_URL", "").strip()),
             },
             "optional_env": {
                 "SAM_API_KEY": bool(os.getenv("SAM_API_KEY", "").strip()),
                 "SEARXNG_URL": bool(os.getenv("SEARXNG_URL", "").strip()),
                 "CRAWL4AI_URL": bool(os.getenv("CRAWL4AI_URL", "").strip()),
-                "POSTGRES_URL": bool(os.getenv("POSTGRES_URL", "").strip()),
+                "BIDRADAR_DB": bool(os.getenv("BIDRADAR_DB", "").strip()),
             },
         }
 

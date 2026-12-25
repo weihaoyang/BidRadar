@@ -151,11 +151,15 @@
 
     const envBox = document.getElementById("env-badges");
     envBox.innerHTML = "";
+    const storageBadge =
+      healthRes.storage?.backend === "sqlite_tmp"
+        ? "SQLite (/tmp) + localStorage"
+        : "SQLite + localStorage";
     const badges = [
       healthRes.serverless ? "Vercel Serverless" : "Local FastAPI",
       healthRes.optional_env?.SAM_API_KEY ? "SAM_API_KEY 已配置" : "SAM_API_KEY 未配置(自动回退)",
       healthRes.optional_env?.SEARXNG_URL ? "SearXNG 已配置" : "SearXNG 可选未启用",
-      healthRes.storage?.postgres_configured ? "Postgres + /tmp" : "SQLite + localStorage",
+      storageBadge,
     ];
     badges.forEach((text) => {
       const span = document.createElement("span");

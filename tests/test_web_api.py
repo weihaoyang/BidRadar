@@ -41,12 +41,31 @@ def test_static_ui_and_health(client):
     assert css.status_code == 200
     js = client.get("/static/app.js")
     assert js.status_code == 200
+    assert "Postgres" not in js.text
 
     health = client.get("/api/health")
     assert health.status_code == 200
     data = health.json()
     assert data["status"] == "ok"
+    assert data["storage"]["backend"] == "sqlite_local"
+    assert "postgres_configured" not in data["storage"]
+    assert "POSTGRES_URL" not in data["optional_env"]
     assert data["optional_env"]["SAM_API_KEY"] is False
+    assert data["optional_env"]["BIDRADAR_DB"] is True
+
+
+def test_health_reports_sqlite_tmp_in_serverless(monkeypatch):
+    monkeypatch.delenv("BIDRADAR_DB", raising=False)
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("POSTGRES_URL", "postgres://unused-example")
+    test_client = TestClient(vercel_app)
+    res = test_client.get("/api/health")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["serverless"] is True
+    assert data["storage"]["backend"] == "sqlite_tmp"
+    assert data["storage"]["sqlite_path"].replace("\\", "/") == "/tmp/bidradar.db"
+    assert "postgres_configured" not in data["storage"]
 
 
 def test_sources_endpoint(client):
