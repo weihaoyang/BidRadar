@@ -497,6 +497,20 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="Web UI static/index.html not found")
         return FileResponse(index_file)
 
+    @app.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
+    def favicon() -> Response:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+            '<rect width="64" height="64" rx="14" fill="#2563eb"/>'
+            '<text x="32" y="42" text-anchor="middle" font-family="system-ui,sans-serif" '
+            'font-size="28" font-weight="800" fill="#ffffff">BR</text></svg>'
+        )
+        return Response(
+            content=svg,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @app.api_route("/api/health", methods=["GET", "HEAD"])
     def health() -> dict[str, Any]:
         config = load_config()
