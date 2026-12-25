@@ -60,9 +60,19 @@ CREATE TABLE IF NOT EXISTS alerts (
 class Store:
     def __init__(self, path: str | Path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        except (OSError, sqlite3.OperationalError):
+            fallback = Path("/tmp/bidradar.db")
+            try:
+                fallback.parent.mkdir(parents=True, exist_ok=True)
+                self.path = fallback
+                self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
+            except (OSError, sqlite3.OperationalError):
+                self.path = Path(":memory:")
+                self.conn = sqlite3.connect(":memory:", check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         self._migrate()

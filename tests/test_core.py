@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+from datetime import date, timedelta
+
+import pytest
+from openpyxl import load_workbook
+
+from bidradar.config import db_path, load_config, sites_dir
+from bidradar.db import Store
+from bidradar.exporters import export_bytes
+from bidradar.fallback import build_curated_tenders, get_curated_by_id, search_curated
+from bidradar.models import Tender
+from bidradar.textutil import clean_text, contains_any, flatten, parse_amount, parse_date
+
+
+def test_textutil_helpers():
+    assert clean_text("<b>Hello &amp;  World</b>") == "Hello & World"
+    assert parse_date("2026年12月5日") == "2026-12-05"
+    assert parse_date("20261225") == "2026-12-25"
+    assert parse_amount("预算金额：125.5万元") == 1_255_000.0
+    assert parse_amount("1.2 亿元") == 120_000_000.0
+    assert contains_any("某政务信息化招标公告", ["信息化", "网络安全"]) is True
+    assert flatten({"eng": "European Cloud Platform"}) == "European Cloud Platform"
+
+
+def test_config_serverless_db_and_sites(monkeypatch, tmp_path):
+    cfg = load_config()
+    monkeypatch.delenv("BIDRADAR_DB", raising=False)
+    monkeypatch.setenv("VERCEL", "1")
+    resolved = db_path(cfg)
+    assert resolved.as_posix() == "/tmp/bidradar.db"
+
+    monkeypatch.setenv("BIDRADAR_DB", str(tmp_path / "custom.db"))
+    assert db_path(cfg) == tmp_path / "custom.db"
+
+    sdir = sites_dir(cfg)
+    assert sdir.exists()
+    assert (sdir / "gd.yaml").exists()
+
+
+def test_store_crud_and_exports(tmp_path):
+    store = Store(tmp_path / "test.db")
+    try:
+        t1 = Tender(
+            source="cebpub",
+            external_id="1001",
+            title="某市人工智能算力中心招标",
+            publish_date=date.today().isoformat(),
+            region="广东省 深圳市",
+            buyer="深圳市大数据中心",
+            amount=5_000_000.0,
+            url="https://example.com/1001",
+            summary="建设算力集群",
+            attachments=[{"name": "招标文件.pdf", "url": "https://example.com/doc.pdf"}],
+        )
+        inserted, updated = store.upsert([t1])
+        assert (inserted, updated) == (1, 0)
+
+        rows = store.search(keyword="人工智能", region="深圳", min_amount=1_000_000)
+        assert len(rows) == 1
+        assert rows[0]["id"] == "cebpub:1001"
+
+        wid = store.add_watch("AI规则", ["人工智能"], regions=["深圳"], min_amount=1_000_000)
+        assert wid > 0
+        watches = store.list_watches()
+        assert len(watches) == 1
+        assert watches[0]["name"] == "AI规则"
+        assert store.remove_watch("AI规则") is True
+
+        csv_out = store.export(tmp_path / "out.csv", fmt="csv")
+        assert csv_out.exists()
+        assert "某市人工智能算力中心招标" in csv_out.read_text(encoding="utf-8-sig")
+
+        xlsx_out = store.export(tmp_path / "out.xlsx", fmt="xlsx")
+        assert xlsx_out.exists()
+    finally:
+        store.close()
+
+
+def test_curated_fallback_filtering():
+    all_items = build_curated_tenders()
+    assert len(all_items) >= 20
+    sources = {item.source for item in all_items}
+    assert {"cebpub", "ggzy", "gd", "js", "zj", "ted", "sam"}.issubset(sources)
+
+    ai_hits = search_curated(keyword="人工智能", days=30)
+    assert len(ai_hits) >= 2
+
+    ted_hits = search_curated(keyword="Cloud", sources=["ted"], days=30)
+    assert ted_hits and all(t.source == "ted" for t in ted_hits)
+
+    high_budget = search_curated(min_amount=20_000_000, days=30)
+    assert high_budget and all((t.amount or 0) >= 20_000_000 for t in high_budget)
+
+    first = all_items[0]
+    fetched = get_curated_by_id(first.id)
+    assert fetched is not None
+    assert fetched.title == first.title
+
+
+def test_stateless_exporters_all_formats():
+    sample_rows = [
+        {
+            "id": "ted:2026-S-1",
+            "source": "ted",
+            "title": "EU Sovereign Cloud Procurement",
+            "publish_date": date.today().isoformat(),
+            "deadline": (date.today() + timedelta(days=14)).isoformat(),
+            "region": "DEU",
+            "buyer": "BSI",
+            "agency": "EU",
+            "category": "72000000",
+            "amount": 4200000,
+            "currency": "EUR",
+            "url": "https://ted.europa.eu/en/notice/2026-S-1",
+            "summary": "Cloud governance",
+            "content": "Full scope",
+            "attachments": [{"name": "spec.pdf", "url": "https://ted.europa.eu/spec.pdf"}],
+        }
+    ]
+
+    csv_bytes, csv_ct, csv_ext = export_bytes(sample_rows, "csv")
+    assert csv_ext == "csv"
+    assert "text/csv" in csv_ct
+    parsed_csv = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8-sig"))))
+    assert parsed_csv[0]["id"] == "ted:2026-S-1"
+    assert "spec.pdf" in parsed_csv[0]["attachments"]
+
+    json_bytes, json_ct, json_ext = export_bytes(sample_rows, "json")
+    assert json_ext == "json"
+    assert "application/json" in json_ct
+    assert json.loads(json_bytes.decode("utf-8"))[0]["title"] == "EU Sovereign Cloud Procurement"
+
+    jsonl_bytes, _, jsonl_ext = export_bytes(sample_rows, "jsonl")
+    assert jsonl_ext == "jsonl"
+    lines = [json.loads(line) for line in jsonl_bytes.decode("utf-8").splitlines() if line.strip()]
+    assert len(lines) == 1
+    assert lines[0]["source"] == "ted"
+
+    xlsx_bytes, xlsx_ct, xlsx_ext = export_bytes(sample_rows, "xlsx")
+    assert xlsx_ext == "xlsx"
+    assert "spreadsheetml" in xlsx_ct
+    wb = load_workbook(io.BytesIO(xlsx_bytes))
+    ws = wb["tenders"]
+    rows = list(ws.iter_rows(values_only=True))
+    assert rows[0][0] == "id"
+    assert rows[1][0] == "ted:2026-S-1"
+
+    with pytest.raises(ValueError):
+        export_bytes(sample_rows, "xml")

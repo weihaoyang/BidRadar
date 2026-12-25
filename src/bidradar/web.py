@@ -1,0 +1,799 @@
+from __future__ import annotations
+
+import os
+import time
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import __version__
+from .config import db_path, is_serverless, load_config
+from .detail import enrich_tender, tender_from_row
+from .engine import SOURCE_LABELS, Engine
+from .exporters import export_bytes
+from .fallback import get_curated_by_id, search_curated
+from .models import Tender
+from .textutil import contains_any
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+SOURCE_METADATA: dict[str, dict[str, Any]] = {
+    "cebpub": {
+        "region": "CN",
+        "requires_key": None,
+        "description": "全国招标投标公共服务平台公开 JSON 接口，覆盖央企与省市平台",
+    },
+    "ggzy": {
+        "region": "CN",
+        "requires_key": None,
+        "description": "全国公共资源交易平台（工程建设 + 政府采购）",
+    },
+    "gd": {
+        "region": "CN",
+        "requires_key": None,
+        "description": "广东省公共资源交易平台（YAML 驱动 JSON 接口）",
+    },
+    "js": {
+        "region": "CN",
+        "requires_key": None,
+        "description": "江苏省公共资源交易平台（inteligentsearch 接口）",
+    },
+    "zj": {
+        "region": "CN",
+        "requires_key": None,
+        "description": "浙江省公共资源交易服务平台（inteligentsearch 接口）",
+    },
+    "ccgp": {
+        "region": "CN",
+        "requires_key": None,
+        "description": "中国政府采购网（HTML 检索，限流严格）",
+    },
+    "ted": {
+        "region": "Global",
+        "requires_key": None,
+        "description": "欧盟 EU TED 官方公开招标 REST API（无需 Key）",
+    },
+    "sam": {
+        "region": "Global",
+        "requires_key": "SAM_API_KEY",
+        "description": "美国 SAM.gov 联邦合同机会 API（需配置 SAM_API_KEY）",
+    },
+    "searxng": {
+        "region": "Global",
+        "requires_key": "SEARXNG_URL",
+        "description": "可选：自建 SearXNG 全网招标发现源（需配置 SEARXNG_URL）",
+    },
+}
+
+
+class ExportRequest(BaseModel):
+    format: str = "csv"
+    keyword: str = ""
+    days: int = 30
+    sources: str | list[str] | None = None
+    region: str | None = None
+    min_amount: float | None = None
+    since: str | None = None
+    until: str | None = None
+    mode: str = "auto"
+    limit: int = 100
+    rows: list[dict[str, Any]] | None = None
+
+
+class WatchRuleIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    keywords: list[str] = Field(default_factory=list)
+    regions: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+    exclude: list[str] = Field(default_factory=list)
+    min_amount: float = 0.0
+    enabled: bool = True
+
+
+class WatchRunRequest(BaseModel):
+    watches: list[WatchRuleIn] | None = None
+    mode: str = "auto"
+    days: int = 14
+
+
+class DetailRequest(BaseModel):
+    id: str | None = None
+    tender: dict[str, Any] | None = None
+    enrich: bool = True
+
+
+def _get_engine() -> Engine:
+    config = load_config()
+    return Engine(config=config)
+
+
+def _split_csv(value: str | list[str] | None) -> list[str]:
+    if not value:
+        return []
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if str(v).strip()]
+    return [item.strip() for item in str(value).split(",") if item.strip()]
+
+
+def _tender_to_dict(
+    tender: Tender,
+    labels: dict[str, str],
+    origin: str = "live",
+) -> dict[str, Any]:
+    return {
+        "id": tender.id,
+        "source": tender.source,
+        "source_label": labels.get(tender.source, tender.source),
+        "external_id": tender.external_id,
+        "title": tender.title,
+        "publish_date": tender.publish_date,
+        "deadline": tender.deadline,
+        "region": tender.region,
+        "buyer": tender.buyer,
+        "agency": tender.agency,
+        "category": tender.category,
+        "amount": tender.amount,
+        "currency": tender.currency or "CNY",
+        "url": tender.url,
+        "summary": tender.summary,
+        "content": tender.content,
+        "attachments": tender.attachments or [],
+        "fetched_at": tender.fetched_at,
+        "origin": origin,
+    }
+
+
+def _row_to_web_dict(
+    row: dict[str, Any],
+    labels: dict[str, str],
+    origin: str = "cached",
+) -> dict[str, Any]:
+    raw = row.get("raw") or {}
+    if isinstance(raw, dict) and raw.get("origin"):
+        origin = str(raw["origin"])
+    return {
+        "id": row.get("id") or f"{row.get('source')}:{row.get('external_id')}",
+        "source": row.get("source"),
+        "source_label": labels.get(str(row.get("source") or ""), str(row.get("source") or "")),
+        "external_id": row.get("external_id"),
+        "title": row.get("title"),
+        "publish_date": row.get("publish_date"),
+        "deadline": row.get("deadline"),
+        "region": row.get("region"),
+        "buyer": row.get("buyer"),
+        "agency": row.get("agency"),
+        "category": row.get("category"),
+        "amount": row.get("amount"),
+        "currency": row.get("currency") or "CNY",
+        "url": row.get("url"),
+        "summary": row.get("summary"),
+        "content": row.get("content"),
+        "attachments": row.get("attachments") or [],
+        "fetched_at": row.get("fetched_at"),
+        "origin": origin,
+    }
+
+
+def _matches_filters(
+    item: dict[str, Any],
+    region: str | None = None,
+    min_amount: float | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    exclude: list[str] | None = None,
+) -> bool:
+    title = str(item.get("title") or "")
+    if exclude and contains_any(title, exclude):
+        return False
+    if region:
+        haystack = " ".join(
+            [
+                str(item.get("region") or ""),
+                str(item.get("buyer") or ""),
+                title,
+            ]
+        ).lower()
+        if region.strip().lower() not in haystack:
+            return False
+    if min_amount and float(item.get("amount") or 0) < float(min_amount):
+        return False
+    pub = item.get("publish_date")
+    if since and pub and str(pub) < since:
+        return False
+    if until and pub and str(pub) > until:
+        return False
+    return True
+
+
+def run_radar_search(
+    keyword: str = "",
+    days: int = 30,
+    sources: list[str] | None = None,
+    region: str | None = None,
+    min_amount: float | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    mode: str = "auto",
+    limit: int = 60,
+    timeout: float = 4.5,
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    engine = _get_engine()
+    try:
+        labels = engine.source_labels()
+        all_known = list(labels.keys())
+        requested_sources = [s for s in (sources or []) if s in labels]
+        if not requested_sources:
+            requested_sources = engine.enabled_sources()
+            # Include sam / searxng in catalog when env keys exist or in fallback mode
+            for opt_id, env_var in (("sam", "SAM_API_KEY"), ("searxng", "SEARXNG_URL")):
+                if opt_id in labels and opt_id not in requested_sources:
+                    if os.getenv(env_var, "").strip() or mode == "fallback" or not keyword.strip():
+                        requested_sources.append(opt_id)
+
+        exclude = (engine.config.get("filters") or {}).get("exclude") or []
+        effective_mode = (mode or "auto").strip().lower()
+        if effective_mode not in ("auto", "live", "fallback"):
+            effective_mode = "auto"
+
+        live_items: list[dict[str, Any]] = []
+        warning_map: dict[str, str] = {}
+        live_sources_used: list[str] = []
+
+        should_query_live = effective_mode == "live" or (
+            effective_mode == "auto" and bool(keyword.strip())
+        )
+
+        if should_query_live:
+            live_query = keyword.strip() or "信息化"
+            # Skip optional unconfigured key sources gracefully with clear status
+            live_targets: list[str] = []
+            for src_id in requested_sources:
+                req_key = (SOURCE_METADATA.get(src_id) or {}).get("requires_key")
+                if req_key and not os.getenv(req_key, "").strip():
+                    warning_map[src_id] = f"未配置 {req_key}，已启用精选回退数据"
+                else:
+                    live_targets.append(src_id)
+
+            if live_targets:
+                tenders, warnings = engine.search(
+                    keyword=live_query,
+                    days=days,
+                    sources=live_targets,
+                    limit=limit,
+                    apply_config_filters=True,
+                    timeout=timeout,
+                    fast=True,
+                )
+                for w in warnings:
+                    warning_map[str(w.get("source"))] = str(w.get("error") or "上游不可达")
+                if tenders:
+                    try:
+                        engine.store.upsert(tenders)
+                    except Exception:
+                        pass
+                for t in tenders:
+                    live_sources_used.append(t.source)
+                    live_items.append(_tender_to_dict(t, labels, origin="live"))
+
+        # Curated fallback + warm cache merge
+        fallback_items: list[dict[str, Any]] = []
+        if effective_mode != "live":
+            curated = search_curated(
+                keyword=keyword,
+                days=days,
+                sources=requested_sources,
+                region=region,
+                since=since,
+                until=until,
+                min_amount=min_amount,
+                exclude=exclude,
+                limit=max(limit, 60),
+            )
+            for t in curated:
+                fallback_items.append(_tender_to_dict(t, labels, origin="fallback"))
+
+            # Also include any warm /tmp SQLite cached items matching the query
+            try:
+                cached_rows = engine.store.search(
+                    keyword=keyword or None,
+                    region=region or None,
+                    source=",".join(requested_sources) if requested_sources else None,
+                    since=since or (date.today() - timedelta(days=max(days, 0))).isoformat(),
+                    until=until or None,
+                    min_amount=min_amount or None,
+                    limit=limit,
+                )
+                for row in cached_rows:
+                    fallback_items.append(_row_to_web_dict(row, labels, origin="cached"))
+            except Exception:
+                pass
+
+        # Deduplicate preserving live > cached > fallback precedence
+        merged: dict[str, dict[str, Any]] = {}
+        for item in fallback_items:
+            if _matches_filters(
+                item,
+                region=region,
+                min_amount=min_amount,
+                since=since,
+                until=until,
+                exclude=exclude,
+            ):
+                merged[item["id"]] = item
+        for item in live_items:
+            if _matches_filters(
+                item,
+                region=region,
+                min_amount=min_amount,
+                since=since,
+                until=until,
+                exclude=exclude,
+            ):
+                merged[item["id"]] = item
+
+        ordered = sorted(
+            merged.values(),
+            key=lambda entry: (
+                entry.get("publish_date") or "",
+                1 if entry.get("origin") == "live" else 0,
+            ),
+            reverse=True,
+        )[:limit]
+
+        # Build transparent per-source status
+        live_count_by_src: dict[str, int] = {}
+        fallback_count_by_src: dict[str, int] = {}
+        for item in ordered:
+            src_id = str(item.get("source") or "")
+            if item.get("origin") == "live":
+                live_count_by_src[src_id] = live_count_by_src.get(src_id, 0) + 1
+            else:
+                fallback_count_by_src[src_id] = fallback_count_by_src.get(src_id, 0) + 1
+
+        sources_status: list[dict[str, Any]] = []
+        for src_id in all_known:
+            if src_id not in requested_sources:
+                continue
+            meta = SOURCE_METADATA.get(src_id) or {}
+            live_n = live_count_by_src.get(src_id, 0)
+            fb_n = fallback_count_by_src.get(src_id, 0)
+            err = warning_map.get(src_id)
+            if live_n > 0:
+                status = "live"
+                detail = f"实时返回 {live_n} 条"
+            elif should_query_live and not err:
+                status = "live_empty" if fb_n == 0 else "fallback"
+                detail = "实时接口无新匹配，已展示精选回退" if fb_n else "实时接口正常，暂无匹配"
+            elif effective_mode == "fallback" or not should_query_live:
+                req_key = meta.get("requires_key")
+                if req_key and not os.getenv(req_key, "").strip():
+                    status = "fallback"
+                    detail = f"未配置 {req_key}，使用精选样例"
+                else:
+                    status = "fallback"
+                    detail = "精选回退快照（输入关键词可触发实时检索）" if not keyword.strip() else "已切换精选回退数据"
+            else:
+                status = "fallback"
+                detail = err or "上游响应超时或限流，已自动回退"
+
+            sources_status.append(
+                {
+                    "id": src_id,
+                    "label": labels.get(src_id, src_id),
+                    "region": meta.get("region", "CN"),
+                    "status": status,
+                    "live_count": live_n,
+                    "fallback_count": fb_n,
+                    "message": detail,
+                }
+            )
+
+        live_total = sum(1 for item in ordered if item.get("origin") == "live")
+        fallback_total = len(ordered) - live_total
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+
+        return {
+            "total": len(ordered),
+            "mode": effective_mode,
+            "elapsed_ms": elapsed_ms,
+            "query": {
+                "keyword": keyword,
+                "days": days,
+                "sources": requested_sources,
+                "region": region or "",
+                "min_amount": min_amount or 0,
+                "since": since or "",
+                "until": until or "",
+            },
+            "summary": {
+                "live_count": live_total,
+                "fallback_count": fallback_total,
+                "live_sources": [s["id"] for s in sources_status if s["status"] == "live"],
+                "fallback_sources": [
+                    s["id"] for s in sources_status if s["status"] == "fallback"
+                ],
+                "banner": _build_banner(
+                    keyword=keyword,
+                    effective_mode=effective_mode,
+                    live_total=live_total,
+                    fallback_total=fallback_total,
+                    sources_status=sources_status,
+                ),
+            },
+            "sources_status": sources_status,
+            "tenders": ordered,
+        }
+    finally:
+        engine.close()
+
+
+def _build_banner(
+    keyword: str,
+    effective_mode: str,
+    live_total: int,
+    fallback_total: int,
+    sources_status: list[dict[str, Any]],
+) -> dict[str, str]:
+    live_names = [s["id"] for s in sources_status if s["status"] == "live"]
+    fb_names = [s["id"] for s in sources_status if s["status"] == "fallback"]
+    if effective_mode == "fallback":
+        return {
+            "level": "info",
+            "title": "精选回退模式（免密钥开箱可用）",
+            "detail": f"当前展示 {fallback_total} 条中国 + 海外精选公开招投标数据（覆盖 {len(fb_names)} 个源）。",
+        }
+    if not keyword.strip() and effective_mode == "auto":
+        return {
+            "level": "info",
+            "title": "双域雷达就绪 · 精选公开快照 + 实时并发检索引擎",
+            "detail": "输入关键词点击「搜索」将并发探测中国+海外公开接口（5s 超时保护），并与精选回退库无缝合并。",
+        }
+    if live_total > 0 and fallback_total > 0:
+        return {
+            "level": "mixed",
+            "title": f"实时 + 回退混合结果（实时 {live_total} 条 / 回退 {fallback_total} 条）",
+            "detail": f"实时命中源: {', '.join(live_names)}；超时/限流或未配置密钥源已自动回退: {', '.join(fb_names)}。",
+        }
+    if live_total > 0:
+        return {
+            "level": "live",
+            "title": f"实时接口返回 {live_total} 条最新标讯",
+            "detail": f"实时数据源: {', '.join(live_names)}。",
+        }
+    return {
+        "level": "fallback",
+        "title": f"上游部分源限流/超时/无直连，已透明回退至精选公开数据（{fallback_total} 条）",
+        "detail": f"已覆盖源: {', '.join(fb_names) or '全部'}；支持正常筛选、详情查看、监控匹配与无状态导出。",
+    }
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title="BidRadar Web Radar",
+        version=__version__,
+        description="中国 + 海外公开招投标多源雷达、监控与无状态导出平台",
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def index() -> FileResponse:
+        index_file = STATIC_DIR / "index.html"
+        if not index_file.exists():
+            raise HTTPException(status_code=404, detail="Web UI static/index.html not found")
+        return FileResponse(index_file)
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        config = load_config()
+        resolved_db = db_path(config)
+        return {
+            "status": "ok",
+            "version": __version__,
+            "serverless": is_serverless(),
+            "storage": {
+                "sqlite_path": str(resolved_db),
+                "postgres_configured": bool(os.getenv("POSTGRES_URL", "").strip()),
+            },
+            "optional_env": {
+                "SAM_API_KEY": bool(os.getenv("SAM_API_KEY", "").strip()),
+                "SEARXNG_URL": bool(os.getenv("SEARXNG_URL", "").strip()),
+                "CRAWL4AI_URL": bool(os.getenv("CRAWL4AI_URL", "").strip()),
+                "POSTGRES_URL": bool(os.getenv("POSTGRES_URL", "").strip()),
+            },
+        }
+
+    @app.get("/api/sources")
+    def list_sources() -> dict[str, Any]:
+        engine = _get_engine()
+        try:
+            labels = engine.source_labels()
+            enabled = set(engine.enabled_sources())
+            items = []
+            for src_id, label in labels.items():
+                meta = SOURCE_METADATA.get(src_id) or {}
+                req_key = meta.get("requires_key")
+                key_configured = bool(os.getenv(req_key, "").strip()) if req_key else True
+                items.append(
+                    {
+                        "id": src_id,
+                        "label": label,
+                        "region": meta.get("region", "CN"),
+                        "enabled": src_id in enabled,
+                        "requires_key": req_key,
+                        "key_configured": key_configured,
+                        "description": meta.get("description", ""),
+                    }
+                )
+            return {"sources": items}
+        finally:
+            engine.close()
+
+    @app.get("/api/search")
+    def api_search(
+        keyword: str = Query("", description="搜索关键词（空格分隔）"),
+        days: int = Query(30, ge=0, le=365),
+        sources: str = Query("", description="逗号分隔的数据源 ID"),
+        region: str = Query("", description="地区过滤"),
+        min_amount: float = Query(0, ge=0),
+        since: str = Query("", description="起始日期 YYYY-MM-DD"),
+        until: str = Query("", description="结束日期 YYYY-MM-DD"),
+        mode: str = Query("auto", description="auto | live | fallback"),
+        limit: int = Query(60, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return run_radar_search(
+            keyword=keyword,
+            days=days,
+            sources=_split_csv(sources) or None,
+            region=region or None,
+            min_amount=min_amount or None,
+            since=since or None,
+            until=until or None,
+            mode=mode,
+            limit=limit,
+        )
+
+    @app.get("/api/tenders/{tender_id:path}")
+    def api_tender_detail(
+        tender_id: str,
+        enrich: bool = Query(False, description="是否尝试实时补全详情"),
+    ) -> dict[str, Any]:
+        engine = _get_engine()
+        try:
+            labels = engine.source_labels()
+            row = engine.store.get(tender_id)
+            if row:
+                data = _row_to_web_dict(row, labels)
+            else:
+                curated = get_curated_by_id(tender_id)
+                if not curated:
+                    raise HTTPException(status_code=404, detail=f"未找到标讯: {tender_id}")
+                data = _tender_to_dict(curated, labels, origin="fallback")
+
+            if enrich and not data.get("content"):
+                try:
+                    t = tender_from_row(
+                        {
+                            **data,
+                            "external_id": data.get("external_id") or tender_id.split(":", 1)[-1],
+                        }
+                    )
+                    enriched = enrich_tender(t)
+                    if enriched.content:
+                        engine.store.upsert([enriched])
+                        data = _tender_to_dict(enriched, labels, origin=data.get("origin", "live"))
+                except Exception:
+                    pass
+            return {"tender": data}
+        finally:
+            engine.close()
+
+    @app.post("/api/detail")
+    def api_detail_post(payload: DetailRequest) -> dict[str, Any]:
+        engine = _get_engine()
+        try:
+            labels = engine.source_labels()
+            tender_data = dict(payload.tender or {})
+            tender_id = payload.id or str(tender_data.get("id") or "")
+            if not tender_data and tender_id:
+                row = engine.store.get(tender_id)
+                if row:
+                    tender_data = _row_to_web_dict(row, labels)
+                else:
+                    curated = get_curated_by_id(tender_id)
+                    if curated:
+                        tender_data = _tender_to_dict(curated, labels, origin="fallback")
+            if not tender_data:
+                raise HTTPException(status_code=404, detail="未找到标讯详情")
+            if payload.enrich and not tender_data.get("content") and tender_data.get("url"):
+                try:
+                    t = tender_from_row(
+                        {
+                            **tender_data,
+                            "external_id": tender_data.get("external_id")
+                            or str(tender_id).split(":", 1)[-1],
+                        }
+                    )
+                    enriched = enrich_tender(t)
+                    if enriched.content:
+                        tender_data = _tender_to_dict(
+                            enriched, labels, origin=str(tender_data.get("origin") or "live")
+                        )
+                except Exception:
+                    pass
+            return {"tender": tender_data}
+        finally:
+            engine.close()
+
+    @app.get("/api/export")
+    def api_export_get(
+        format: str = Query("csv", description="csv | json | jsonl | xlsx"),
+        keyword: str = Query(""),
+        days: int = Query(30, ge=0, le=365),
+        sources: str = Query(""),
+        region: str = Query(""),
+        min_amount: float = Query(0, ge=0),
+        since: str = Query(""),
+        until: str = Query(""),
+        mode: str = Query("auto"),
+        limit: int = Query(100, ge=1, le=500),
+    ) -> Response:
+        result = run_radar_search(
+            keyword=keyword,
+            days=days,
+            sources=_split_csv(sources) or None,
+            region=region or None,
+            min_amount=min_amount or None,
+            since=since or None,
+            until=until or None,
+            mode=mode,
+            limit=limit,
+        )
+        try:
+            payload, media_type, ext = export_bytes(result["tenders"], fmt=format)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        filename = f"bidradar_{date.today().strftime('%Y%m%d')}.{ext}"
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.post("/api/export")
+    def api_export_post(req: ExportRequest) -> Response:
+        if req.rows is not None:
+            rows = req.rows
+        else:
+            result = run_radar_search(
+                keyword=req.keyword,
+                days=req.days,
+                sources=_split_csv(req.sources) or None,
+                region=req.region,
+                min_amount=req.min_amount,
+                since=req.since,
+                until=req.until,
+                mode=req.mode,
+                limit=req.limit,
+            )
+            rows = result["tenders"]
+        try:
+            payload, media_type, ext = export_bytes(rows, fmt=req.format)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        filename = f"bidradar_{date.today().strftime('%Y%m%d')}.{ext}"
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get("/api/watches")
+    def api_list_watches() -> dict[str, Any]:
+        engine = _get_engine()
+        try:
+            return {"watches": engine.store.list_watches()}
+        finally:
+            engine.close()
+
+    @app.post("/api/watches")
+    def api_add_watch(rule: WatchRuleIn) -> dict[str, Any]:
+        engine = _get_engine()
+        try:
+            watch_id = engine.store.add_watch(
+                name=rule.name.strip(),
+                keywords=rule.keywords,
+                regions=rule.regions,
+                sources=rule.sources,
+                exclude=rule.exclude,
+                min_amount=rule.min_amount,
+            )
+            return {"id": watch_id, "watch": rule.model_dump()}
+        finally:
+            engine.close()
+
+    @app.delete("/api/watches/{name}")
+    def api_delete_watch(name: str) -> dict[str, Any]:
+        engine = _get_engine()
+        try:
+            removed = engine.store.remove_watch(name)
+            return {"removed": removed, "name": name}
+        finally:
+            engine.close()
+
+    @app.post("/api/watches/run")
+    def api_run_watches(req: WatchRunRequest | None = None) -> dict[str, Any]:
+        payload = req or WatchRunRequest()
+        engine = _get_engine()
+        try:
+            if payload.watches is not None:
+                watches = [w.model_dump() for w in payload.watches if w.enabled]
+            else:
+                watches = engine.store.list_watches()
+        finally:
+            engine.close()
+
+        results: list[dict[str, Any]] = []
+        for watch in watches:
+            keywords = watch.get("keywords") or []
+            kw_str = " ".join(k for k in keywords if k)
+            sources = watch.get("sources") or None
+            search_res = run_radar_search(
+                keyword=kw_str,
+                days=payload.days,
+                sources=sources,
+                min_amount=watch.get("min_amount") or None,
+                mode=payload.mode,
+                limit=50,
+            )
+            regions = watch.get("regions") or []
+            exclude = watch.get("exclude") or []
+            matched_tenders = []
+            for item in search_res["tenders"]:
+                text = f"{item.get('title') or ''} {item.get('region') or ''} {item.get('summary') or ''}"
+                if exclude and contains_any(str(item.get("title") or ""), exclude):
+                    continue
+                if regions and not contains_any(text, regions):
+                    continue
+                matched_tenders.append(item)
+            results.append(
+                {
+                    "watch": watch.get("name"),
+                    "keywords": keywords,
+                    "matched": len(matched_tenders),
+                    "tenders": matched_tenders[:25],
+                    "summary": search_res["summary"],
+                }
+            )
+        return {"runs": results}
+
+    @app.get("/api/stats")
+    def api_stats() -> dict[str, Any]:
+        engine = _get_engine()
+        try:
+            stats = engine.store.stats()
+            curated = search_curated(keyword="", days=365, limit=500)
+            stats["curated_count"] = len(curated)
+            stats["serverless"] = is_serverless()
+            return stats
+        finally:
+            engine.close()
+
+    return app
+
+
+app = create_app()

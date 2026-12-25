@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from pathlib import Path
 from typing import Any
 
@@ -70,11 +71,32 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     return config
 
 
+def is_serverless() -> bool:
+    return bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
+
+
 def db_path(config: dict[str, Any]) -> Path:
+    env_db = os.getenv("BIDRADAR_DB")
+    if env_db:
+        return Path(env_db).expanduser()
     raw = Path(str(config.get("db") or "./data/bidradar.db")).expanduser()
     if raw.is_absolute():
         return raw
+    if is_serverless():
+        return Path("/tmp/bidradar.db")
     return Path(config.get("_base_dir") or Path.cwd()) / raw
+
+
+def sites_dir(config: dict[str, Any] | None = None) -> Path:
+    candidates: list[Path] = []
+    if config and config.get("_base_dir"):
+        candidates.append(Path(str(config["_base_dir"])) / "sites")
+    candidates.append(Path.cwd() / "sites")
+    candidates.append(Path(__file__).resolve().parents[2] / "sites")
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
 
 
 def write_default_config(path: str | Path | None = None) -> Path:

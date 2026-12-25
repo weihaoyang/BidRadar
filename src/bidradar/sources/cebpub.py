@@ -170,8 +170,9 @@ class CebpubSource(BaseSource):
             self.client.close()
         except Exception:
             pass
-        self.client = make_client(referer=PORTAL, timeout=30.0)
+        timeout = getattr(self, "_timeout", 30.0)
+        self.client = make_client(referer=PORTAL, timeout=timeout)
         try:
-            self.client.get(PORTAL, timeout=15.0)
+            self.client.get(PORTAL, timeout=min(timeout, 15.0))
         except Exception:
             pass

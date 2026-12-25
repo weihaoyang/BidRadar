@@ -45,18 +45,27 @@ def request_with_retry(
     method: str,
     url: str,
     retries: int = 3,
+    backoff: float = 1.5,
     **kwargs,
 ) -> httpx.Response:
     last_error: Exception | None = None
-    for attempt in range(retries):
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
         try:
             response = client.request(method, url, **kwargs)
             if response.status_code in (429, 500, 502, 503, 504):
-                time.sleep(1.5 * (attempt + 1))
+                last_error = httpx.HTTPStatusError(
+                    f"HTTP {response.status_code}",
+                    request=response.request,
+                    response=response,
+                )
+                if attempt + 1 < attempts and backoff > 0:
+                    time.sleep(backoff * (attempt + 1))
                 continue
             response.raise_for_status()
             return response
         except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
             last_error = exc
-            time.sleep(1.5 * (attempt + 1))
+            if attempt + 1 < attempts and backoff > 0:
+                time.sleep(backoff * (attempt + 1))
     raise RuntimeError(f"请求失败: {method} {url}: {last_error}")

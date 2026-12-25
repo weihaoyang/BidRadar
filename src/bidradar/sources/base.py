@@ -16,19 +16,33 @@ class BaseSource:
     referer: str | None = None
     min_interval = 1.0
 
-    def __init__(self, timeout: float = 30.0):
+    def __init__(
+        self,
+        timeout: float = 30.0,
+        min_interval: float | None = None,
+        retries: int = 3,
+        backoff: float = 1.5,
+    ):
+        self._timeout = timeout
+        self._retries = retries
+        self._backoff = backoff
+        interval = self.min_interval if min_interval is None else min_interval
         self.client = make_client(referer=self.referer, timeout=timeout)
-        self.limiter = RateLimiter(self.min_interval)
+        self.limiter = RateLimiter(interval)
 
     def close(self) -> None:
         self.client.close()
 
     def get(self, url: str, **kwargs):
         self.limiter.wait()
+        kwargs.setdefault("retries", self._retries)
+        kwargs.setdefault("backoff", self._backoff)
         return request_with_retry(self.client, "GET", url, **kwargs)
 
     def post(self, url: str, **kwargs):
         self.limiter.wait()
+        kwargs.setdefault("retries", self._retries)
+        kwargs.setdefault("backoff", self._backoff)
         return request_with_retry(self.client, "POST", url, **kwargs)
 
     def search(self, keyword: str, days: int = 7, limit: int = 50) -> list[Tender]:

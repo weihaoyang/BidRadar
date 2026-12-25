@@ -82,7 +82,14 @@ class YamlSiteSource(BaseSource):
     - html: 请求 HTML 列表页，按 CSS 选择器取字段（可选 Crawl4AI 渲染）
     """
 
-    def __init__(self, config: dict[str, Any], timeout: float = 30.0):
+    def __init__(
+        self,
+        config: dict[str, Any],
+        timeout: float = 30.0,
+        min_interval: float | None = None,
+        retries: int = 3,
+        backoff: float = 1.5,
+    ):
         self.config = config
         self.id = str(config["id"])
         self.label = str(config.get("name") or self.id)
@@ -92,7 +99,12 @@ class YamlSiteSource(BaseSource):
             or None
         )
         self.min_interval = float(config.get("min_interval", 1.0))
-        super().__init__(timeout=timeout)
+        super().__init__(
+            timeout=timeout,
+            min_interval=min_interval,
+            retries=retries,
+            backoff=backoff,
+        )
 
     def search(self, keyword: str, days: int = 7, limit: int = 50) -> list[Tender]:
         mode = str(self.config.get("type", "json")).lower()
