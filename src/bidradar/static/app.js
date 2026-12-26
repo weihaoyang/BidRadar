@@ -1,6 +1,7 @@
 (() => {
   const WATCHES_KEY = "bidradar.watches.v1";
   const SAVED_KEY = "bidradar.saved.v1";
+  const LAST_SEARCH_KEY = "bidradar.last_search.v1";
 
   const DEFAULT_WATCHES = [
     {
@@ -284,6 +285,13 @@
       const data = await res.json();
       if (seq !== searchSeq) return;
       state.tenders = data.tenders || [];
+      try {
+        if (!q.keyword && !q.region && !q.min_amount) {
+          localStorage.setItem(LAST_SEARCH_KEY, JSON.stringify(data));
+        }
+      } catch {
+        // ignore storage quota errors
+      }
       renderSearchResult(data);
     } catch (err) {
       if (err?.name === "AbortError" || seq !== searchSeq) return;
@@ -943,11 +951,43 @@
     updateCounts();
     renderWatches();
     renderSavedTable();
+
+    // Instant zero-blank-load hydration: localStorage cache -> fast fallback -> live multi-source
+    let hydratedInstant = false;
     try {
-      await loadSources();
+      const cachedRaw = localStorage.getItem(LAST_SEARCH_KEY);
+      if (cachedRaw) {
+        const cachedData = JSON.parse(cachedRaw);
+        if (cachedData && Array.isArray(cachedData.tenders) && cachedData.tenders.length) {
+          state.tenders = cachedData.tenders;
+          renderSearchResult(cachedData);
+          hydratedInstant = true;
+        }
+      }
     } catch {
-      showToast("公开信源列表加载缓慢，正在尝试直接拉取标讯");
+      // ignore malformed cache
     }
+
+    const sourcesPromise = loadSources().catch(() => {
+      showToast("公开信源列表加载缓慢，正在尝试直接拉取标讯");
+    });
+
+    if (!hydratedInstant) {
+      try {
+        const fastRes = await fetch("/api/search?mode=fallback&days=30");
+        if (fastRes.ok) {
+          const fastData = await fastRes.json();
+          if (Array.isArray(fastData.tenders) && fastData.tenders.length && !state.tenders.length) {
+            state.tenders = fastData.tenders;
+            renderSearchResult(fastData);
+          }
+        }
+      } catch {
+        // continue to live search
+      }
+    }
+
+    await sourcesPromise;
     await runSearch();
   }
 
