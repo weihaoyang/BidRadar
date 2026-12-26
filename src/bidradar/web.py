@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -141,6 +142,15 @@ class WatchRuleIn(BaseModel):
     enabled: bool = True
 
 
+class WatchPatchIn(BaseModel):
+    enabled: bool | None = None
+    keywords: list[str] | None = None
+    regions: list[str] | None = None
+    sources: list[str] | None = None
+    exclude: list[str] | None = None
+    min_amount: float | None = None
+
+
 class WatchRunRequest(BaseModel):
     watches: list[WatchRuleIn] | None = None
     mode: str = "auto"
@@ -279,6 +289,16 @@ def _format_user(account: dict[str, Any] | None) -> dict[str, Any] | None:
     }
 
 
+def _storage_backend_name() -> str:
+    config = load_config()
+    resolved_db = db_path(config)
+    if str(resolved_db) == ":memory:":
+        return "sqlite_memory"
+    if is_serverless() or str(resolved_db).replace("\\", "/").startswith("/tmp"):
+        return "sqlite_tmp"
+    return "sqlite_local"
+
+
 def _session_response_payload(
     cfg: SingSeqPlatformConfig,
     account: dict[str, Any] | None,
@@ -292,19 +312,74 @@ def _session_response_payload(
         "balance": balance if balance is not None else [],
         "product_code": cfg.product_code,
         "plans_url": plans_url(cfg.base_url, cfg.product_code, subject_id=subject_id or None),
+        "storage": {"backend": _storage_backend_name()},
     }
 
 
-def _resolve_authenticated_user(request: Request) -> dict[str, Any] | None:
+def _resolve_authenticated_user(
+    request: Request,
+    response: Response | None = None,
+) -> dict[str, Any] | None:
     access_token = _read_access_token(request)
-    if not access_token:
+    refresh_token = (request.cookies.get(REFRESH_COOKIE) or "").strip()
+    if not access_token and not refresh_token:
         return None
     try:
         cfg = resolve_platform_config(_request_origin(request))
-        account = fetch_account_me(base_url=cfg.base_url, access_token=access_token, timeout=6.0)
-        return _format_user(account)
-    except (PlatformAPIError, PlatformContractError):
+    except PlatformContractError:
         return None
+
+    if access_token:
+        try:
+            account = fetch_account_me(base_url=cfg.base_url, access_token=access_token, timeout=6.0)
+            return _format_user(account)
+        except PlatformAPIError as exc:
+            if exc.status != 401:
+                return None
+        except PlatformContractError:
+            return None
+
+    if not refresh_token:
+        return None
+
+    secure = _is_secure_cookie(request)
+    try:
+        tokens = refresh_oauth_token(
+            base_url=cfg.base_url,
+            client_id=cfg.client_id,
+            refresh_token=refresh_token,
+            timeout=6.0,
+        )
+        if not tokens.get("refresh_token"):
+            tokens = {**tokens, "refresh_token": refresh_token}
+        new_access = str(tokens.get("access_token") or "")
+        if not new_access:
+            return None
+        account = fetch_account_me(base_url=cfg.base_url, access_token=new_access, timeout=6.0)
+        user = _format_user(account)
+        if user and response is not None:
+            _set_session_cookies(response, tokens, secure=secure)
+            _apply_no_store(response)
+        return user
+    except PlatformAPIError as exc:
+        if exc.status in (400, 401) and response is not None:
+            _clear_session_cookies(response, secure=secure)
+            _apply_no_store(response)
+        return None
+    except PlatformContractError:
+        return None
+
+
+def _unauthenticated_watch_response(response: Response) -> JSONResponse:
+    err = JSONResponse(
+        status_code=401,
+        content={
+            "detail": "云端监控规则同步需要登录奇点序列统一账号；未登录状态下规则仅保存在当前浏览器本地。",
+        },
+    )
+    for cookie_hdr in response.headers.getlist("set-cookie"):
+        err.headers.append("set-cookie", cookie_hdr)
+    return _apply_no_store(err)
 
 
 def _tender_dedupe_key(item: dict[str, Any]) -> tuple[str, str, str]:
@@ -812,7 +887,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=_cors_allowed_origins(),
         allow_credentials=True,
-        allow_methods=["GET", "POST", "DELETE", "HEAD", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "HEAD", "OPTIONS"],
         allow_headers=["Content-Type", "Authorization"],
     )
 
@@ -911,7 +986,7 @@ def create_app() -> FastAPI:
             _clear_oauth_cookies(response, secure=secure)
             return response
 
-        if clean_state != expected_state:
+        if not secrets.compare_digest(clean_state, expected_state):
             response = JSONResponse(
                 status_code=400,
                 content={
@@ -1154,23 +1229,12 @@ def create_app() -> FastAPI:
 
     @app.api_route("/api/health", methods=["GET", "HEAD"])
     def health() -> dict[str, Any]:
-        config = load_config()
-        resolved_db = db_path(config)
-        storage_backend = (
-            "sqlite_memory"
-            if str(resolved_db) == ":memory:"
-            else (
-                "sqlite_tmp"
-                if is_serverless() or str(resolved_db).replace("\\", "/").startswith("/tmp")
-                else "sqlite_local"
-            )
-        )
         return {
             "status": "ok",
             "version": __version__,
             "serverless": is_serverless(),
             "storage": {
-                "backend": storage_backend,
+                "backend": _storage_backend_name(),
             },
         }
 
@@ -1373,29 +1437,29 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/api/watches")
-    def api_list_watches(request: Request) -> dict[str, Any]:
+    def api_list_watches(request: Request, response: Response) -> dict[str, Any]:
         owner_id: str | None = None
         if is_serverless():
-            user = _resolve_authenticated_user(request)
+            user = _resolve_authenticated_user(request, response=response)
             if not user:
                 return {"watches": [], "storage": "browser_local", "authenticated": False}
             owner_id = str(user["user_id"])
         engine = _get_engine()
         try:
-            return {"watches": engine.store.list_watches(owner_id=owner_id)}
+            return {
+                "watches": engine.store.list_watches(owner_id=owner_id),
+                "storage": _storage_backend_name(),
+            }
         finally:
             engine.close()
 
     @app.post("/api/watches")
-    def api_add_watch(request: Request, rule: WatchRuleIn) -> dict[str, Any]:
+    def api_add_watch(request: Request, response: Response, rule: WatchRuleIn) -> Any:
         owner_id: str | None = None
         if is_serverless():
-            user = _resolve_authenticated_user(request)
+            user = _resolve_authenticated_user(request, response=response)
             if not user:
-                raise HTTPException(
-                    status_code=401,
-                    detail="云端监控规则同步需要登录奇点序列统一账号；未登录状态下规则仅保存在当前浏览器本地。",
-                )
+                return _unauthenticated_watch_response(response)
             owner_id = str(user["user_id"])
         engine = _get_engine()
         try:
@@ -1406,22 +1470,46 @@ def create_app() -> FastAPI:
                 sources=rule.sources,
                 exclude=rule.exclude,
                 min_amount=rule.min_amount,
+                enabled=rule.enabled,
                 owner_id=owner_id,
             )
             return {"id": watch_id, "watch": rule.model_dump()}
         finally:
             engine.close()
 
-    @app.delete("/api/watches/{name}")
-    def api_delete_watch(request: Request, name: str) -> dict[str, Any]:
+    @app.patch("/api/watches/{name}")
+    def api_patch_watch(request: Request, response: Response, name: str, patch: WatchPatchIn) -> Any:
         owner_id: str | None = None
         if is_serverless():
-            user = _resolve_authenticated_user(request)
+            user = _resolve_authenticated_user(request, response=response)
             if not user:
-                raise HTTPException(
-                    status_code=401,
-                    detail="云端监控规则同步需要登录奇点序列统一账号；未登录状态下规则仅保存在当前浏览器本地。",
-                )
+                return _unauthenticated_watch_response(response)
+            owner_id = str(user["user_id"])
+        engine = _get_engine()
+        try:
+            updated = engine.store.update_watch(
+                name,
+                owner_id=owner_id,
+                enabled=patch.enabled,
+                keywords=patch.keywords,
+                regions=patch.regions,
+                sources=patch.sources,
+                exclude=patch.exclude,
+                min_amount=patch.min_amount,
+            )
+            if not updated:
+                raise HTTPException(status_code=404, detail=f"未找到监控规则: {name}")
+            return {"updated": True, "watch": updated}
+        finally:
+            engine.close()
+
+    @app.delete("/api/watches/{name}")
+    def api_delete_watch(request: Request, response: Response, name: str) -> Any:
+        owner_id: str | None = None
+        if is_serverless():
+            user = _resolve_authenticated_user(request, response=response)
+            if not user:
+                return _unauthenticated_watch_response(response)
             owner_id = str(user["user_id"])
         engine = _get_engine()
         try:
@@ -1431,20 +1519,26 @@ def create_app() -> FastAPI:
             engine.close()
 
     @app.post("/api/watches/run")
-    def api_run_watches(request: Request, req: WatchRunRequest | None = None) -> dict[str, Any]:
+    def api_run_watches(
+        request: Request,
+        response: Response,
+        req: WatchRunRequest | None = None,
+    ) -> dict[str, Any]:
         payload = req or WatchRunRequest()
         if payload.watches is not None:
             watches = [w.model_dump() for w in payload.watches if w.enabled]
         else:
             owner_id: str | None = None
             if is_serverless():
-                user = _resolve_authenticated_user(request)
+                user = _resolve_authenticated_user(request, response=response)
                 if not user:
                     return {"runs": []}
                 owner_id = str(user["user_id"])
             engine = _get_engine()
             try:
-                watches = engine.store.list_watches(owner_id=owner_id)
+                watches = [
+                    w for w in engine.store.list_watches(owner_id=owner_id) if w.get("enabled", True)
+                ]
             finally:
                 engine.close()
 

@@ -29,7 +29,7 @@
         </div>
       </div>
       <div class="topbar-actions">
-        <a class="btn btn-topbar desktop-only" href="https://dbwvoelrt1mogsqg.public.blob.vercel-storage.com/releases/BidRadar-v1.0.0-win64.exe" download title="下载 BidRadar Windows 独立客户端 BidRadar-v1.0.0-win64.exe (16.7 MB)">
+        <a class="btn btn-topbar desktop-only" href="https://dbwvoelrt1mogsqg.public.blob.vercel-storage.com/releases/BidRadar-v1.1.0-win64.exe" download title="下载 BidRadar Windows 独立客户端 BidRadar-v1.1.0-win64.exe (29.7 MB)">
           <span>Windows 客户端 (.exe) ↓</span>
         </a>
         <a class="btn btn-topbar" href="https://github.com/weihaoyang/BidRadar" target="_blank" rel="noreferrer" title="查看 BidRadar 开源仓库与 Python CLI / MCP Server">
@@ -239,7 +239,7 @@
         <div class="panel-header">
           <div>
             <h2>监控规则台</h2>
-            <p id="watch-storage-note" class="muted-text watch-storage-note">当前规则保存在本机浏览器本地；登录奇点序列统一账号后可同步至云端。</p>
+            <p id="watch-storage-note" class="muted-text watch-storage-note">监控规则保存在本机浏览器，支持随时导出 JSON 备份。</p>
           </div>
           <div class="panel-actions">
             <button type="button" class="btn btn-outline" id="backup-workspace-btn">备份规则与收藏</button>
@@ -340,11 +340,11 @@
       <form id="watch-form" class="dialog-body watch-form">
         <div class="field">
           <label for="w-name">规则名称 *</label>
-          <input id="w-name" name="name" required placeholder="例如：华南人工智能与政务云">
+          <input id="w-name" name="name" required placeholder="例如：华南人工智能与政务云" autofocus>
         </div>
         <div class="field">
           <label for="w-keywords">关键词（逗号分隔）*</label>
-          <input id="w-keywords" name="keywords" required placeholder="例如：人工智能, 算力, 网络安全" autofocus>
+          <input id="w-keywords" name="keywords" required placeholder="例如：人工智能, 算力, 网络安全">
         </div>
         <div class="field">
           <label for="w-regions">限定地区（逗号分隔，留空不限）</label>

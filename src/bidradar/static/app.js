@@ -33,6 +33,7 @@
     watches: loadStorage(WATCHES_KEY, DEFAULT_WATCHES),
     saved: loadStorage(SAVED_KEY, []),
     lastWatchHits: [],
+    storageBackend: null,
     auth: {
       authenticated: false,
       user: null,
@@ -195,22 +196,52 @@
     return `${window.location.pathname || "/"}${window.location.search || ""}`;
   }
 
+  function isDurableWatchStorage() {
+    return Boolean(
+      state.storageBackend &&
+      state.storageBackend !== "sqlite_tmp" &&
+      state.storageBackend !== "sqlite_memory"
+    );
+  }
+
   function updateWatchStorageNote() {
     const note = document.getElementById("watch-storage-note");
     if (!note) return;
-    if (state.auth?.authenticated) {
-      note.textContent = "已登录奇点序列统一账号 · 监控规则已启用云端同步，并保留当前浏览器本地缓存。";
+    if (state.storageBackend === "sqlite_tmp" || state.storageBackend === "sqlite_memory") {
+      note.textContent = "当前为无状态云端演示环境，监控规则保存在本机浏览器（登录奇点序列账号可同步身份与额度）；可通过「备份规则与收藏」导出 JSON 备份。";
+    } else if (isDurableWatchStorage() && state.auth?.authenticated) {
+      note.textContent = "已登录奇点序列统一账号 · 监控规则已启用服务端持久化同步，并保留当前浏览器本地缓存。";
+    } else if (isDurableWatchStorage()) {
+      note.textContent = "当前规则保存在本机浏览器本地；登录奇点序列统一账号后可启用服务端持久化同步，也可随时导出 JSON 备份。";
     } else {
-      note.textContent = "当前未登录 · 监控规则仅保存在本机浏览器本地（不落云端）；登录奇点序列统一账号可云端同步，也可随时导出 JSON 备份。";
+      note.textContent = "监控规则保存在本机浏览器，支持随时导出 JSON 备份。";
+    }
+  }
+
+  async function loadHealth() {
+    try {
+      const res = await fetch("/api/health", { credentials: "same-origin" });
+      if (!res.ok) return;
+      const data = await res.json();
+      const backend = data?.storage?.backend;
+      if (backend) {
+        state.storageBackend = String(backend);
+        updateWatchStorageNote();
+      }
+    } catch {
+      // Keep current storageBackend state
     }
   }
 
   async function hydrateCloudWatches() {
-    if (!state.auth?.authenticated) return;
+    if (!state.auth?.authenticated || !isDurableWatchStorage()) return;
     try {
       const res = await fetch("/api/watches", { credentials: "same-origin" });
       if (!res.ok) return;
       const data = await res.json();
+      if (data?.storage && (data.storage === "sqlite_tmp" || data.storage === "sqlite_memory" || data.storage === "browser_local")) {
+        return;
+      }
       const cloudWatches = Array.isArray(data.watches) ? data.watches : [];
       if (!cloudWatches.length) return;
       const byName = new Map(state.watches.map((w) => [w.name, w]));
@@ -306,12 +337,15 @@
       if (res.ok) {
         const data = await res.json();
         state.auth = data;
+        if (data?.storage?.backend && !state.storageBackend) {
+          state.storageBackend = String(data.storage.backend);
+        }
       }
     } catch {
       // Keep default unauthenticated state
     }
     renderAuthSlot();
-    if (state.auth?.authenticated) {
+    if (state.auth?.authenticated && isDurableWatchStorage()) {
       await hydrateCloudWatches();
     }
   }
@@ -819,11 +853,39 @@
       toggleBtn.type = "button";
       toggleBtn.className = "btn btn-sm btn-outline";
       toggleBtn.textContent = w.enabled ? "暂停" : "启用";
-      toggleBtn.addEventListener("click", () => {
+      toggleBtn.addEventListener("click", async () => {
         state.watches[idx].enabled = !state.watches[idx].enabled;
+        const updated = state.watches[idx];
         saveStorage(WATCHES_KEY, state.watches);
         renderWatches();
         renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
+        const verb = updated.enabled ? "启用" : "暂停";
+        if (state.auth?.authenticated && isDurableWatchStorage()) {
+          try {
+            let res = await fetch(`/api/watches/${encodeURIComponent(updated.name)}`, {
+              method: "PATCH",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ enabled: updated.enabled }),
+            });
+            if (res.status === 404) {
+              res = await fetch("/api/watches", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(updated),
+              });
+            }
+            if (!res.ok) {
+              throw new Error(`HTTP ${res.status}`);
+            }
+            showToast(`已${verb}规则并同步服务端：${updated.name}`);
+          } catch (err) {
+            showToast(`已在本机${verb}规则，但服务端同步失败：${err.message || "网络异常"}`);
+          }
+        } else {
+          showToast(`已在本机浏览器${verb}规则：${updated.name}`);
+        }
       });
 
       const runOneBtn = document.createElement("button");
@@ -836,14 +898,27 @@
       delBtn.type = "button";
       delBtn.className = "btn btn-sm btn-danger-outline";
       delBtn.textContent = "删除";
-      delBtn.addEventListener("click", () => {
+      delBtn.addEventListener("click", async () => {
         const removed = state.watches.splice(idx, 1)[0];
         saveStorage(WATCHES_KEY, state.watches);
         updateCounts();
         renderWatches();
         renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
-        if (removed?.name && state.auth?.authenticated) {
-          fetch(`/api/watches/${encodeURIComponent(removed.name)}`, { method: "DELETE" }).catch(() => {});
+        if (removed?.name && state.auth?.authenticated && isDurableWatchStorage()) {
+          try {
+            const res = await fetch(`/api/watches/${encodeURIComponent(removed.name)}`, {
+              method: "DELETE",
+              credentials: "same-origin",
+            });
+            if (!res.ok) {
+              throw new Error(`HTTP ${res.status}`);
+            }
+            showToast(`已删除监控规则并同步服务端：${removed.name}`);
+          } catch (err) {
+            showToast(`已从本机删除规则，但服务端同步失败：${err.message || "网络异常"}`);
+          }
+        } else if (removed?.name) {
+          showToast(`已从本机浏览器删除监控规则：${removed.name}`);
         }
       });
 
@@ -1101,7 +1176,7 @@
     });
     document.getElementById("watch-cancel-btn").addEventListener("click", () => watchDialog.close());
 
-    document.getElementById("watch-form").addEventListener("submit", (e) => {
+    document.getElementById("watch-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const splitList = (val) => val.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
       const rule = {
@@ -1121,15 +1196,30 @@
       renderWatches();
       renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
       watchDialog.close();
-      if (state.auth?.authenticated) {
-        fetch("/api/watches", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(rule),
-        }).catch(() => {});
-        showToast(`已保存监控规则并同步云端：${rule.name}`);
+      if (state.auth?.authenticated && isDurableWatchStorage()) {
+        try {
+          const res = await fetch("/api/watches", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(rule),
+          });
+          if (!res.ok) {
+            let errDetail = `HTTP ${res.status}`;
+            try {
+              const errBody = await res.json();
+              if (errBody?.detail) errDetail = String(errBody.detail);
+            } catch {
+              // ignore non-json error body
+            }
+            throw new Error(errDetail);
+          }
+          showToast(`已保存监控规则并同步服务端：${rule.name}`);
+        } catch (err) {
+          showToast(`规则已保存在本机浏览器，但服务端同步失败：${err.message || "网络异常"}`);
+        }
       } else {
-        showToast(`已保存监控规则到浏览器本地：${rule.name}`);
+        showToast(`已保存监控规则到本机浏览器：${rule.name}`);
       }
     });
 
@@ -1161,14 +1251,18 @@
       // ignore malformed cache
     }
 
-    // Run auth session, sources & search in parallel so cold start never serializes behind /api/sources
+    // Run health, auth session, sources & search in parallel so cold start never serializes behind /api/sources
     await Promise.allSettled([
+      loadHealth(),
       loadAuthSession(),
       loadSources().catch(() => {
         showToast("公开信源列表加载缓慢，正在直接拉取标讯");
       }),
       runSearch(),
     ]);
+    if (state.auth?.authenticated && isDurableWatchStorage()) {
+      await hydrateCloudWatches();
+    }
   }
 
   boot();

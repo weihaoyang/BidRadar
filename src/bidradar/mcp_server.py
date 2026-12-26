@@ -141,7 +141,7 @@ def list_sources() -> str:
         enabled = set(engine.enabled_sources())
         data = [
             {"id": name, "name": label, "enabled": name in enabled}
-            for name, label in SOURCE_LABELS.items()
+            for name, label in engine.source_labels().items()
         ]
         return json.dumps(data, ensure_ascii=False, indent=2)
     finally:

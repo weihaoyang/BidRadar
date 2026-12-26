@@ -277,6 +277,8 @@ class Engine:
         output: list[dict] = []
         webhook = (self.config.get("notify") or {}).get("webhook") or ""
         for watch in self.store.list_watches():
+            if watch.get("enabled") is False:
+                continue
             matches: dict[str, Tender] = {}
             warnings: list[dict] = []
             source_names = watch.get("sources") or None

@@ -36,9 +36,11 @@ MAX_DETAIL_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_DETAIL_REDIRECTS = 5
 
 _FOOTER_NOISE_RE = re.compile(
-    r"(网站地图|网站声明|版权所有|主办单位|承办单位|技术支持|京ICP备|粤ICP备|苏ICP备|浙ICP备|"
-    r"ICP备\d+|公网安备|联系我们|隐私政策|关于我们|无障碍浏览|政府网站找错|版权声明|"
-    r"免责声明|设为首页|加入收藏|返回顶部|网站标识码)",
+    r"(网站地图|网站声明|版权所有|主办单位|主办[：:]|指导单位|承办单位|技术支持|"
+    r"邮政编码|添加收藏|【我要打印】|【关闭】|阅读次数|"
+    r"京ICP备|粤ICP备|苏ICP备|浙ICP备|ICP备\d+|公网安备|联系我们|隐私政策|"
+    r"关于我们|无障碍浏览|政府网站找错|版权声明|免责声明|设为首页|加入收藏|"
+    r"返回顶部|网站标识码|^\s*\|+\s*$)",
     re.I,
 )
 _PROCUREMENT_SIGNAL_RE = re.compile(
@@ -442,7 +444,7 @@ def _parse_generic(html: str, base_url: str) -> Detail:
     content = content[:30000]
     for marker in ("项目概况", "一、项目基本情况", "招标公告", "采购公告"):
         index = content.find(marker)
-        if 0 < index < 1200:
+        if 0 <= index < 1200:
             content = content[index:]
             break
     content = _clean_extracted_content(content)

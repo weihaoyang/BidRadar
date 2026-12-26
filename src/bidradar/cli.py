@@ -151,6 +151,7 @@ def sources() -> None:
         "ggzy": "全国公共资源交易平台，覆盖工程+政府采购",
         "ccgp": "中国政府采购网，HTML 检索，限流较严",
         "ted": "EU TED 官方 API，无需 Key",
+        "worldbank": "世界银行全球公开采购与国际竞标接口，无需 Key",
         "sam": "美国 SAM.gov，需要 SAM_API_KEY",
         "searxng": "可选：自建 SearXNG 全网发现，需要 SEARXNG_URL",
         "gd": "广东省公共资源交易平台（YAML JSON 接口）",
@@ -615,7 +616,17 @@ def whoami(
             account = fetch_account_me(base_url=base_url, access_token=access_token)
         except PlatformAPIError as exc:
             if exc.status != 401:
-                console.print(f"[red]查询统一账号失败[/red]: {exc}")
+                if as_json:
+                    console.print_json(
+                        data={
+                            "authenticated": False,
+                            "product_code": product_code,
+                            "error": str(exc),
+                            "reason_code": "platform_account_unavailable",
+                        }
+                    )
+                else:
+                    console.print(f"[red]查询统一账号失败[/red]: {exc}")
                 raise typer.Exit(1)
 
     if account is None and refresh_token:
@@ -648,11 +659,30 @@ def whoami(
         except PlatformAPIError as exc:
             if exc.status in (400, 401):
                 _clear_cli_auth()
-            console.print(f"[yellow]登录会话已失效，请重新执行 bidradar login。[/yellow] ({exc})")
+            if as_json:
+                console.print_json(
+                    data={
+                        "authenticated": False,
+                        "product_code": product_code,
+                        "error": str(exc),
+                        "reason_code": "session_expired" if exc.status in (400, 401) else "refresh_failed",
+                    }
+                )
+            else:
+                console.print(f"[yellow]登录会话已失效，请重新执行 bidradar login。[/yellow] ({exc})")
             raise typer.Exit(1)
 
     if account is None:
-        console.print("[yellow]登录会话已失效，请重新执行 bidradar login。[/yellow]")
+        if as_json:
+            console.print_json(
+                data={
+                    "authenticated": False,
+                    "product_code": product_code,
+                    "reason_code": "session_expired",
+                }
+            )
+        else:
+            console.print("[yellow]登录会话已失效，请重新执行 bidradar login。[/yellow]")
         raise typer.Exit(1)
 
     try:

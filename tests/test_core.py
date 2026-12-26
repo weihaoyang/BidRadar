@@ -351,3 +351,50 @@ def test_export_neutralizes_spreadsheet_formula_injection():
 
     json_bytes, _, _ = export_bytes(rows, "json")
     assert json.loads(json_bytes.decode("utf-8"))[0]["title"].startswith("=HYPERLINK")
+
+
+def test_store_export_neutralizes_dde_formula_injection_and_watch_enabled(tmp_path):
+    """Value: protects=CLI/MCP Store.export() shares hardened DDE neutralization in CSV and XLSX."""
+    store = Store(tmp_path / "dde.db")
+    try:
+        malicious = Tender(
+            source="ggzy",
+            external_id="dde-1",
+            title="=CMD|' /C calc'!A0",
+            publish_date=date.today().isoformat(),
+            region="@SUM(1+1)",
+            buyer="+cmd|' /C notepad'!A0",
+            summary="-2+3+cmd|' /C calc'!A0",
+            url="https://www.ggzy.gov.cn/deal/dde-1.html",
+        )
+        store.upsert([malicious])
+
+        csv_path = store.export(tmp_path / "dde.csv", fmt="csv")
+        parsed_csv = list(csv.DictReader(io.StringIO(csv_path.read_text(encoding="utf-8-sig"))))[0]
+        assert parsed_csv["title"] == "'=CMD|' /C calc'!A0"
+        assert parsed_csv["buyer"].startswith("'+")
+        assert parsed_csv["region"].startswith("'@")
+        assert parsed_csv["summary"].startswith("'-")
+
+        xlsx_path = store.export(tmp_path / "dde.xlsx", fmt="xlsx")
+        wb = load_workbook(xlsx_path)
+        ws = wb["tenders"]
+        rows = list(ws.iter_rows(values_only=True))
+        vals = dict(zip(rows[0], rows[1]))
+        assert vals["title"] == "'=CMD|' /C calc'!A0"
+        assert vals["buyer"].startswith("'+")
+        assert vals["region"].startswith("'@")
+        assert vals["summary"].startswith("'-")
+
+        json_path = store.export(tmp_path / "dde.json", fmt="json")
+        assert json.loads(json_path.read_text(encoding="utf-8"))[0]["title"] == "=CMD|' /C calc'!A0"
+
+        # Watch enabled persistence & update_watch
+        store.add_watch("暂停规则", ["算力"], enabled=False)
+        listed = store.list_watches()
+        assert listed[0]["enabled"] is False
+        updated = store.update_watch("暂停规则", enabled=True)
+        assert updated is not None and updated["enabled"] is True
+        assert store.list_watches()[0]["enabled"] is True
+    finally:
+        store.close()

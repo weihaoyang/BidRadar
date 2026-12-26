@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS watches (
     sources TEXT DEFAULT '[]',
     exclude TEXT DEFAULT '[]',
     min_amount REAL DEFAULT 0,
+    enabled INTEGER DEFAULT 1,
     created_at TEXT NOT NULL
 );
 
@@ -64,6 +65,7 @@ CREATE TABLE IF NOT EXISTS user_watches (
     sources TEXT DEFAULT '[]',
     exclude TEXT DEFAULT '[]',
     min_amount REAL DEFAULT 0,
+    enabled INTEGER DEFAULT 1,
     created_at TEXT NOT NULL,
     UNIQUE(owner_id, name)
 );
@@ -104,6 +106,12 @@ class Store:
         for name in ("content", "attachments"):
             if name not in columns:
                 self.conn.execute(f"ALTER TABLE tenders ADD COLUMN {name} TEXT")
+        for table in ("watches", "user_watches"):
+            wcols = {
+                row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if "enabled" not in wcols:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN enabled INTEGER DEFAULT 1")
 
     def close(self) -> None:
         self.conn.close()
@@ -222,49 +230,13 @@ class Store:
         fmt: str = "csv",
         **filters,
     ) -> Path:
+        from .exporters import export_bytes
+
         rows = self.search(limit=1_000_000, **filters)
+        payload, _media_type, _ext = export_bytes(rows, fmt=fmt)
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        fmt = fmt.lower()
-        if fmt in ("json", "jsonl"):
-            if fmt == "jsonl":
-                with target.open("w", encoding="utf-8") as handle:
-                    for row in rows:
-                        handle.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
-            else:
-                target.write_text(
-                    json.dumps(rows, ensure_ascii=False, indent=2, default=str),
-                    encoding="utf-8",
-                )
-        elif fmt == "csv":
-            fields = [
-                "id", "source", "title", "publish_date", "deadline", "region",
-                "buyer", "agency", "category", "amount", "currency", "url",
-                "summary", "content", "attachments",
-            ]
-            with target.open("w", encoding="utf-8-sig", newline="") as handle:
-                writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
-                writer.writeheader()
-                writer.writerows(self._flatten_export_row(row) for row in rows)
-        elif fmt in ("xlsx", "excel"):
-            try:
-                from openpyxl import Workbook
-            except ImportError as exc:  # pragma: no cover
-                raise RuntimeError("导出 xlsx 需要安装 openpyxl: pip install openpyxl") from exc
-            workbook = Workbook(write_only=True)
-            sheet = workbook.create_sheet("tenders")
-            fields = [
-                "id", "source", "title", "publish_date", "deadline", "region",
-                "buyer", "agency", "category", "amount", "currency", "url",
-                "summary", "content", "attachments",
-            ]
-            sheet.append(fields)
-            for row in rows:
-                flat = self._flatten_export_row(row)
-                sheet.append([flat.get(field) for field in fields])
-            workbook.save(target)
-        else:
-            raise ValueError(f"不支持的导出格式: {fmt}")
+        target.write_bytes(payload)
         return target
 
     # ---- 监控规则 ----
@@ -276,19 +248,22 @@ class Store:
         sources: list[str] | None = None,
         exclude: list[str] | None = None,
         min_amount: float = 0,
+        enabled: bool = True,
         owner_id: str | None = None,
     ) -> int:
         from datetime import datetime, timezone
 
         with self._lock:
             now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            enabled_int = 1 if enabled else 0
             if owner_id:
                 cursor = self.conn.execute(
-                    """INSERT INTO user_watches (owner_id, name, keywords, regions, sources, exclude, min_amount, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """INSERT INTO user_watches (owner_id, name, keywords, regions, sources, exclude, min_amount, enabled, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(owner_id, name) DO UPDATE SET keywords=excluded.keywords,
                     regions=excluded.regions, sources=excluded.sources,
-                    exclude=excluded.exclude, min_amount=excluded.min_amount""",
+                    exclude=excluded.exclude, min_amount=excluded.min_amount,
+                    enabled=excluded.enabled""",
                     (
                         owner_id,
                         name,
@@ -297,16 +272,18 @@ class Store:
                         json.dumps(sources or [], ensure_ascii=False),
                         json.dumps(exclude or [], ensure_ascii=False),
                         min_amount,
+                        enabled_int,
                         now_iso,
                     ),
                 )
             else:
                 cursor = self.conn.execute(
-                    """INSERT INTO watches (name, keywords, regions, sources, exclude, min_amount, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """INSERT INTO watches (name, keywords, regions, sources, exclude, min_amount, enabled, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(name) DO UPDATE SET keywords=excluded.keywords,
                     regions=excluded.regions, sources=excluded.sources,
-                    exclude=excluded.exclude, min_amount=excluded.min_amount""",
+                    exclude=excluded.exclude, min_amount=excluded.min_amount,
+                    enabled=excluded.enabled""",
                     (
                         name,
                         json.dumps(keywords, ensure_ascii=False),
@@ -314,11 +291,71 @@ class Store:
                         json.dumps(sources or [], ensure_ascii=False),
                         json.dumps(exclude or [], ensure_ascii=False),
                         min_amount,
+                        enabled_int,
                         now_iso,
                     ),
                 )
             self.conn.commit()
             return int(cursor.lastrowid or 0)
+
+    def update_watch(
+        self,
+        name: str,
+        *,
+        owner_id: str | None = None,
+        enabled: bool | None = None,
+        keywords: list[str] | None = None,
+        regions: list[str] | None = None,
+        sources: list[str] | None = None,
+        exclude: list[str] | None = None,
+        min_amount: float | None = None,
+    ) -> dict | None:
+        updates: list[str] = []
+        params: list = []
+        if enabled is not None:
+            updates.append("enabled = ?")
+            params.append(1 if enabled else 0)
+        if keywords is not None:
+            updates.append("keywords = ?")
+            params.append(json.dumps(keywords, ensure_ascii=False))
+        if regions is not None:
+            updates.append("regions = ?")
+            params.append(json.dumps(regions, ensure_ascii=False))
+        if sources is not None:
+            updates.append("sources = ?")
+            params.append(json.dumps(sources, ensure_ascii=False))
+        if exclude is not None:
+            updates.append("exclude = ?")
+            params.append(json.dumps(exclude, ensure_ascii=False))
+        if min_amount is not None:
+            updates.append("min_amount = ?")
+            params.append(min_amount)
+
+        with self._lock:
+            table = "user_watches" if owner_id else "watches"
+            if updates:
+                if owner_id:
+                    sql = f"UPDATE {table} SET {', '.join(updates)} WHERE owner_id = ? AND name = ?"
+                    cursor = self.conn.execute(sql, [*params, owner_id, name])
+                else:
+                    sql = f"UPDATE {table} SET {', '.join(updates)} WHERE name = ?"
+                    cursor = self.conn.execute(sql, [*params, name])
+                self.conn.commit()
+                if cursor.rowcount == 0:
+                    return None
+            if owner_id:
+                row = self.conn.execute(
+                    "SELECT * FROM user_watches WHERE owner_id = ? AND name = ?",
+                    (owner_id, name),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT * FROM watches WHERE name = ?",
+                    (name,),
+                ).fetchone()
+            if not row:
+                return None
+            return self._watch_row_to_dict(row)
 
     def list_watches(self, owner_id: str | None = None) -> list[dict]:
         if owner_id:
@@ -328,16 +365,18 @@ class Store:
             ).fetchall()
         else:
             rows = self.conn.execute("SELECT * FROM watches ORDER BY id").fetchall()
-        result = []
-        for row in rows:
-            item = dict(row)
-            for key in ("keywords", "regions", "sources", "exclude"):
-                try:
-                    item[key] = json.loads(item.get(key) or "[]")
-                except json.JSONDecodeError:
-                    item[key] = []
-            result.append(item)
-        return result
+        return [self._watch_row_to_dict(row) for row in rows]
+
+    @staticmethod
+    def _watch_row_to_dict(row: sqlite3.Row) -> dict:
+        item = dict(row)
+        for key in ("keywords", "regions", "sources", "exclude"):
+            try:
+                item[key] = json.loads(item.get(key) or "[]")
+            except json.JSONDecodeError:
+                item[key] = []
+        item["enabled"] = bool(item.get("enabled", 1))
+        return item
 
     def remove_watch(self, name: str, owner_id: str | None = None) -> bool:
         with self._lock:

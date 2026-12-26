@@ -19,7 +19,7 @@ colors:
   border-hairline: "#D0D6DD"
   ink-primary: "#11182C"
   ink-secondary: "#494752"
-  ink-muted: "#717377"
+  ink-muted: "#64676C"
   backdrop-scrim: "#898E97"
 spacing:
   2xs: 2px
@@ -49,7 +49,7 @@ rounded:
 - **Page Surface (`#FBFCFD`):** High-legibility daylight backdrop for dense tender tables.
 - **Command Header (`#11182C`):** Authoritative institutional contrast strip.
 - **Primary Action (`#154571`) & Secondary Accent (`#4E6F8A`):** Restrained cobalt-navy hierarchy.
-- **Borders (`#D0D6DD`) & Muted Copy (`#717377` / `#494752`):** Clean scannability without visual clutter.
+- **Borders (`#D0D6DD`) & Muted Copy (`#64676C` / `#494752`):** Clean scannability without visual clutter.
 
 ## Layout & Interaction
 

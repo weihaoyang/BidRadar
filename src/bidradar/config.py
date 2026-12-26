@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +94,9 @@ def sites_dir(config: dict[str, Any] | None = None) -> Path:
     if config and config.get("_base_dir"):
         candidates.append(Path(str(config["_base_dir"])) / "sites")
     candidates.append(Path.cwd() / "sites")
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "sites")
     candidates.append(Path(__file__).resolve().parents[2] / "sites")
     for candidate in candidates:
         if candidate.exists():

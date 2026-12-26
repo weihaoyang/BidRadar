@@ -1105,18 +1105,175 @@ def test_design_tokens_mobile_cascade_and_watch_dedupe_guards(client):
     fav = client.get("/favicon.ico").text
 
     # DESIGN.md color tokens & monospace tabular-nums
-    for token in ("#FBFCFD", "#11182C", "#154571", "#4E6F8A", "#D0D6DD", "#494752", "#717377"):
+    for token in ("#FBFCFD", "#11182C", "#154571", "#4E6F8A", "#D0D6DD", "#494752", "#64676C"):
         assert token in css
     assert "JetBrains Mono" in css
+    assert "@font-face" in css
+    assert "/static/fonts/inter-latin-wght-normal.woff2" in css
+    assert "/static/fonts/jetbrains-mono-latin-wght-normal.woff2" in css
+    assert client.get("/static/fonts/inter-latin-wght-normal.woff2").status_code == 200
+    assert client.get("/static/fonts/jetbrains-mono-latin-wght-normal.woff2").status_code == 200
     assert "#154571" in fav
     assert "%23154571" in html
+
+    # Dialog autofocus on field #1 (#w-name), not field #2 (#w-keywords)
+    assert 'id="w-name"' in html and 'placeholder="例如：华南人工智能与政务云" autofocus' in html
+    assert 'id="w-keywords" name="keywords" required placeholder="例如：人工智能, 算力, 网络安全">' in html
 
     # Mobile cascade: no min-height: 36px rule AFTER @media (max-width: 640px)
     mobile_idx = css.index("@media (max-width: 640px)")
     assert "min-height: 36px" not in css[mobile_idx:]
     assert "min-height: 44px" in css[mobile_idx:]
 
-    # Watch deduplication & cloud hydration
+    # Watch deduplication, honest sqlite_tmp copy & checked fetch
     assert "seenHitIds" in js
     assert "hydrateCloudWatches" in js
     assert "watch-storage-note" in html
+    assert "BidRadar-v1.1.0-win64.exe" in html
+    assert "当前为无状态云端演示环境，监控规则保存在本机浏览器（登录奇点序列账号可同步身份与额度）" in js
+
+
+def test_ggzy_portal_shell_footer_noise_stripped():
+    from bidradar.detail import _clean_extracted_content, _parse_generic
+
+    html = """
+    <html><body>
+      <div class="detail-content">
+        <p>一、项目基本情况</p>
+        <p>项目名称：国家政务算力基础设施公开招标公告</p>
+        <p>预算金额：680万元</p>
+        <p>阅读次数：128</p>
+        <p>添加收藏</p>
+        <p>【我要打印】</p>
+        <p>【关闭】</p>
+        <p>|</p>
+        <p>主办：国家信息中心</p>
+        <p>指导单位：国家发展和改革委员会</p>
+        <p>邮政编码：100045</p>
+      </div>
+    </body></html>
+    """
+    parsed = _parse_generic(html, "https://www.ggzy.gov.cn/information/html/a/999.shtml")
+    assert "国家政务算力基础设施公开招标公告" in parsed.content
+    assert "680万元" in parsed.content
+    for noise in ("主办：", "指导单位", "邮政编码", "添加收藏", "【我要打印】", "【关闭】", "阅读次数"):
+        assert noise not in parsed.content
+    assert "\n|\n" not in f"\n{parsed.content}\n"
+
+    only_noise = _clean_extracted_content("主办:某中心\n指导单位：某委\n邮政编码：100000\n|\n【我要打印】\n【关闭】")
+    assert only_noise == ""
+
+
+def test_watches_silent_refresh_and_enabled_persistence(client, monkeypatch):
+    from bidradar import singseq_platform as sp
+    from bidradar import web as web_mod
+
+    monkeypatch.setenv("VERCEL", "1")
+    refresh_calls = []
+
+    def fake_refresh(**kwargs):
+        refresh_calls.append(kwargs["refresh_token"])
+        if kwargs["refresh_token"] == "bad_ref":
+            raise sp.PlatformAPIError(401, "invalid_grant")
+        return {
+            "access_token": "tok_acc_fresh",
+            "refresh_token": "tok_ref_fresh",
+            "expires_in": 3600,
+        }
+
+    def fake_me(**kwargs):
+        if kwargs["access_token"] == "tok_acc_expired":
+            raise sp.PlatformAPIError(401, "expired")
+        if kwargs["access_token"] == "tok_acc_fresh":
+            return {"id": "u_watch_1", "name": "规则用户", "email": "w@singseq.com", "subject_id": "sub_w1"}
+        raise sp.PlatformAPIError(401, "unauthorized")
+
+    monkeypatch.setattr(web_mod, "refresh_oauth_token", fake_refresh)
+    monkeypatch.setattr(web_mod, "fetch_account_me", fake_me)
+
+    # POST /api/watches with expired access cookie + valid refresh cookie -> silent refresh rotates cookies and persists enabled=False
+    client.cookies.clear()
+    client.cookies.set(web_mod.ACCESS_COOKIE, "tok_acc_expired")
+    client.cookies.set(web_mod.REFRESH_COOKIE, "ref_1")
+    post_res = client.post(
+        "/api/watches",
+        json={"name": "静默续期规则", "keywords": ["算力"], "enabled": False},
+    )
+    assert post_res.status_code == 200
+    assert post_res.json()["watch"]["enabled"] is False
+    post_cookies = post_res.headers.get_list("set-cookie")
+    assert any(f"{web_mod.ACCESS_COOKIE}=tok_acc_fresh" in c for c in post_cookies)
+    assert any(f"{web_mod.REFRESH_COOKIE}=tok_ref_fresh" in c for c in post_cookies)
+
+    # GET /api/watches with the rotated fresh access cookie reflects persisted enabled=False
+    client.cookies.clear()
+    client.cookies.set(web_mod.ACCESS_COOKIE, "tok_acc_fresh")
+    get_res = client.get("/api/watches")
+    assert get_res.status_code == 200
+    assert get_res.json()["watches"][0]["enabled"] is False
+
+    # PATCH /api/watches/{name} with missing access cookie + valid refresh cookie -> rotates cookies and updates enabled=True
+    client.cookies.clear()
+    client.cookies.set(web_mod.REFRESH_COOKIE, "ref_2")
+    patch_res = client.patch("/api/watches/静默续期规则", json={"enabled": True})
+    assert patch_res.status_code == 200
+    assert patch_res.json()["updated"] is True
+    assert patch_res.json()["watch"]["enabled"] is True
+    patch_cookies = patch_res.headers.get_list("set-cookie")
+    assert any(f"{web_mod.ACCESS_COOKIE}=tok_acc_fresh" in c for c in patch_cookies)
+
+    # Invalid refresh token on PATCH -> 401 and clears cookies
+    client.cookies.clear()
+    client.cookies.set(web_mod.REFRESH_COOKIE, "bad_ref")
+    bad_patch = client.patch("/api/watches/静默续期规则", json={"enabled": False})
+    assert bad_patch.status_code == 401
+    assert any("Max-Age=0" in c for c in bad_patch.headers.get_list("set-cookie"))
+    assert refresh_calls == ["ref_1", "ref_2", "bad_ref"]
+
+
+def test_cli_whoami_json_error_and_sources_and_mcp_list_sources(monkeypatch, tmp_path):
+    from bidradar import cli as cli_mod
+    from bidradar import mcp_server as mcp_mod
+    from bidradar import singseq_platform as sp
+
+    auth_file = tmp_path / "auth.json"
+    monkeypatch.setenv("BIDRADAR_AUTH_FILE", str(auth_file))
+    monkeypatch.setenv("BIDRADAR_DB", str(tmp_path / "cli_mcp.db"))
+
+    # 1. Expired access + failed refresh -> whoami --json MUST emit valid JSON
+    auth_file.write_text(
+        json.dumps({"access_token": "expired_tok", "refresh_token": "bad_ref_tok", "product_code": "bidradar"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cli_mod, "fetch_account_me", lambda **kwargs: (_ for _ in ()).throw(sp.PlatformAPIError(401, "expired")))
+    monkeypatch.setattr(cli_mod, "refresh_oauth_token", lambda **kwargs: (_ for _ in ()).throw(sp.PlatformAPIError(401, "invalid_grant")))
+
+    runner = CliRunner()
+    res_expired = runner.invoke(cli_app, ["whoami", "--json"])
+    assert res_expired.exit_code == 1
+    parsed = json.loads(res_expired.stdout)
+    assert parsed["authenticated"] is False
+    assert parsed["reason_code"] == "session_expired"
+    assert not auth_file.exists()
+
+    # 2. Expired access without refresh token -> whoami --json MUST emit valid JSON
+    auth_file.write_text(
+        json.dumps({"access_token": "expired_tok", "refresh_token": "", "product_code": "bidradar"}),
+        encoding="utf-8",
+    )
+    res_no_ref = runner.invoke(cli_app, ["whoami", "--json"])
+    assert res_no_ref.exit_code == 1
+    parsed_no_ref = json.loads(res_no_ref.stdout)
+    assert parsed_no_ref["authenticated"] is False
+
+    # 3. bidradar sources includes worldbank description
+    src_res = runner.invoke(cli_app, ["sources"])
+    assert src_res.exit_code == 0
+    assert "worldbank" in src_res.stdout
+    assert "世界银行" in src_res.stdout
+
+    # 4. MCP list_sources() includes YAML provincial sites (gd, js, zj) and worldbank
+    mcp_sources = json.loads(mcp_mod.list_sources())
+    mcp_ids = {item["id"] for item in mcp_sources}
+    for expected in ("gd", "js", "zj", "worldbank", "ted", "ggzy"):
+        assert expected in mcp_ids
