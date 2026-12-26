@@ -24,11 +24,14 @@
           </svg>
         </div>
         <div>
-          <h1 class="brand-title">BidRadar 招投标情报雷达</h1>
-          <p class="brand-sub">中国公共资源（广东 / 江苏 / 浙江 / 央企）+ 欧盟 EU TED &amp; 世界银行实时聚合</p>
+          <h1 class="brand-title">BidRadar</h1>
+          <p class="brand-sub">CN 公共资源 · EU TED · World Bank</p>
         </div>
       </div>
       <div class="topbar-actions">
+        <a class="btn btn-topbar" href="https://github.com/weihaoyang/BidRadar/archive/refs/heads/main.zip" download title="下载 BidRadar Python CLI 与 MCP Server 客户端包 (.zip)">
+          <span>CLI / MCP 客户端 ↓</span>
+        </a>
         <span class="status-pill-top" id="live-sync-badge" aria-live="polite">
           <span class="dot dot-online" aria-hidden="true"></span>
           <span>多源实时同步</span>
@@ -95,8 +98,8 @@
         <form id="search-form" class="search-panel">
           <div class="search-row-primary">
             <div class="field field-grow">
-              <label for="kw-input">关键词检索（支持中英文多词空格分隔）</label>
-              <input id="kw-input" name="keyword" type="search" placeholder="输入关键词如：信息化、人工智能、网络安全、Software、Infrastructure（留空查看最新全库）">
+              <label for="kw-input">关键词</label>
+              <input id="kw-input" name="keyword" type="search" placeholder="信息化 / 人工智能 / Software（留空查最新）">
             </div>
             <div class="field field-mode">
               <label for="mode-select">检索策略</label>
@@ -175,11 +178,11 @@
           </details>
         </form>
 
-        <!-- Calm Source Status Strip -->
+        <!-- Compact Source Health Strip -->
         <div id="status-banner" class="status-banner status-info" role="status" aria-live="polite">
           <div class="status-main">
-            <strong id="status-title">正在同步全球公开招投标数据源…</strong>
-            <p id="status-detail">正在并发检索欧盟 EU TED、世界银行及中国公开招投标平台…</p>
+            <strong id="status-title">同步中…</strong>
+            <p id="status-detail" hidden></p>
           </div>
           <div id="source-health-list" class="source-health-list"></div>
         </div>
@@ -224,7 +227,6 @@
         <div class="panel-header">
           <div>
             <h2>监控规则台</h2>
-            <p class="muted-text">设置关键词、地区、信源与最低预算规则。命中标讯会在主列表中自动高亮提示，也可一键跨源实时扫描。</p>
           </div>
           <div class="panel-actions">
             <button type="button" class="btn btn-outline" id="backup-workspace-btn">备份规则与收藏</button>
@@ -250,7 +252,6 @@
         <div class="panel-header">
           <div>
             <h2>已收藏标讯</h2>
-            <p class="muted-text">收藏的招标公告会持久保存于本地浏览器，支持随时查看详情与批量导出 CSV / Excel。</p>
           </div>
           <div class="panel-actions">
             <button type="button" class="btn btn-sm btn-outline saved-export-btn" data-fmt="csv">导出 CSV</button>
