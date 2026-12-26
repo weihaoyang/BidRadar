@@ -6,6 +6,7 @@ from datetime import date, datetime
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"[\s\u3000]+")
+_HSPACE_RE = re.compile(r"[ \t\r\f\v\u00a0\u3000]+")
 _DATE_RE = re.compile(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})")
 _COMPACT_DATE_RE = re.compile(r"\b(20\d{2})(\d{2})(\d{2})\b")
 _AMOUNT_RE = re.compile(
@@ -22,19 +23,25 @@ def clean_text(value: object) -> str:
     return text.strip()
 
 
+def _normalize_multiline_text(text: str) -> str:
+    """按行折叠水平连续空白（空格、制表符、NBSP、全角空格），保留段落换行。"""
+    lines = [_HSPACE_RE.sub(" ", line).strip() for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
 def html_to_text(value: object) -> str:
-    """保留段落换行的 HTML 转文本。"""
+    """保留段落换行的 HTML 转文本，并折叠行内多余空白。"""
     if value is None:
         return ""
     text = str(value)
     text = text.replace("<![CDATA[", "").replace("]]>", "")
     if "<" not in text:
-        return text.strip()
+        return _normalize_multiline_text(html.unescape(text))
     try:
         from bs4 import BeautifulSoup
 
         soup = BeautifulSoup(text, "lxml")
-        return soup.get_text("\n", strip=True)
+        return _normalize_multiline_text(soup.get_text("\n", strip=True))
     except Exception:
         return clean_text(text)
 
@@ -90,9 +97,10 @@ def parse_amount(value: object, default_text: str = "") -> float | None:
 
 
 def contains_any(text: str, words: list[str] | tuple[str, ...] | None) -> bool:
-    if not words:
+    if not words or not text:
         return False
-    return any(word and word in text for word in words)
+    lowered = text.lower()
+    return any(word and word.lower() in lowered for word in words)
 
 
 def flatten(value: object) -> str:

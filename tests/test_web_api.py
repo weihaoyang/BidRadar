@@ -778,3 +778,345 @@ def test_serverless_watches_block_anonymous_writes_and_cors_restricted(client, m
 
     cors_ok = client.get("/api/health", headers={"Origin": "https://bidradar-eight.vercel.app"})
     assert cors_ok.headers.get("access-control-allow-origin") == "https://bidradar-eight.vercel.app"
+
+
+def test_contains_any_and_watches_run_case_insensitive_english(client, monkeypatch):
+    from bidradar.textutil import contains_any
+
+    sample_text = "industry specific software package ... cloud licencií"
+    assert contains_any(sample_text, ["Software", "Cloud"]) is True
+    assert contains_any(sample_text, ["SOFTWARE"]) is True
+    assert contains_any(sample_text, ["CLOUD"]) is True
+    assert contains_any(sample_text, ["Blockchain"]) is False
+
+    today = date.today().isoformat()
+
+    def fake_search(self, keyword, days=7, sources=None, limit=50, apply_config_filters=True, timeout=None, fast=False):
+        return [
+            Tender(
+                source="ted",
+                external_id="TED-MIX-1",
+                title="industry specific software package ... cloud licencií",
+                publish_date=today,
+                region="SVK",
+                buyer="Ministry of Finance",
+                currency="EUR",
+                url="https://ted.europa.eu/en/notice/TED-MIX-1",
+            ),
+            Tender(
+                source="ted",
+                external_id="TED-MIX-2",
+                title="Enterprise Software Maintenance Framework",
+                publish_date=today,
+                region="DEU",
+                buyer="Bund",
+                currency="EUR",
+                url="https://ted.europa.eu/en/notice/TED-MIX-2",
+            ),
+        ], []
+
+    monkeypatch.setattr(Engine, "search", fake_search)
+
+    res_title = client.post(
+        "/api/watches/run",
+        json={
+            "mode": "live",
+            "days": 14,
+            "watches": [
+                {
+                    "name": "Mixed Case Rule",
+                    "keywords": ["Software", "Cloud"],
+                    "regions": [],
+                    "sources": ["ted"],
+                    "exclude": [],
+                    "min_amount": 0,
+                    "enabled": True,
+                }
+            ],
+        },
+    )
+    assert res_title.status_code == 200
+    run_title = res_title.json()["runs"][0]
+    assert run_title["matched"] == 2
+    assert any("cloud licencií" in t["title"] for t in run_title["tenders"])
+
+    res_upper = client.post(
+        "/api/watches/run",
+        json={
+            "mode": "live",
+            "days": 14,
+            "watches": [
+                {
+                    "name": "Upper Software",
+                    "keywords": ["Software"],
+                    "sources": ["ted"],
+                    "enabled": True,
+                }
+            ],
+        },
+    )
+    res_lower = client.post(
+        "/api/watches/run",
+        json={
+            "mode": "live",
+            "days": 14,
+            "watches": [
+                {
+                    "name": "Lower software",
+                    "keywords": ["software"],
+                    "sources": ["ted"],
+                    "enabled": True,
+                }
+            ],
+        },
+    )
+    assert res_upper.status_code == 200 and res_lower.status_code == 200
+    assert res_upper.json()["runs"][0]["matched"] == res_lower.json()["runs"][0]["matched"] == 2
+
+
+def test_get_auth_session_transparent_silent_refresh_and_cookie_clearing(client, monkeypatch):
+    from bidradar import singseq_platform as sp
+    from bidradar import web as web_mod
+
+    monkeypatch.setenv("VERCEL", "1")
+    refreshed_calls = []
+
+    def fake_refresh(**kwargs):
+        refreshed_calls.append(kwargs["refresh_token"])
+        if kwargs["refresh_token"] == "bad_refresh":
+            raise sp.PlatformAPIError(401, "invalid_grant")
+        return {
+            "access_token": "tok_access_rotated",
+            "refresh_token": "tok_refresh_rotated",
+            "expires_in": 3600,
+        }
+
+    def fake_me(**kwargs):
+        if kwargs["access_token"] == "tok_access_expired":
+            raise sp.PlatformAPIError(401, "expired")
+        return {
+            "id": "u_silent_1",
+            "name": "静默续期用户",
+            "email": "silent@singseq.com",
+            "subject_id": "sub_silent",
+        }
+
+    monkeypatch.setattr(web_mod, "refresh_oauth_token", fake_refresh)
+    monkeypatch.setattr(web_mod, "fetch_account_me", fake_me)
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_usage_balance",
+        lambda **kwargs: [{"metric": "watch_scan", "remaining": 42}],
+    )
+
+    # Case 1: Missing ACCESS_COOKIE + valid REFRESH_COOKIE -> silent refresh succeeds and rotates Secure cookies
+    client.cookies.clear()
+    client.cookies.set(web_mod.REFRESH_COOKIE, "valid_refresh_1")
+    r1 = client.get("/api/auth/session")
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["authenticated"] is True
+    assert b1["user"]["display_name"] == "静默续期用户"
+    assert b1["balance"][0]["remaining"] == 42
+    set_cookies_1 = r1.headers.get_list("set-cookie")
+    acc_cookie = [c for c in set_cookies_1 if f"{web_mod.ACCESS_COOKIE}=tok_access_rotated" in c][0]
+    ref_cookie = [c for c in set_cookies_1 if f"{web_mod.REFRESH_COOKIE}=tok_refresh_rotated" in c][0]
+    for c in (acc_cookie, ref_cookie):
+        assert "HttpOnly" in c
+        assert "Secure" in c
+        assert "samesite=lax" in c.lower()
+
+    # Case 2: Expired ACCESS_COOKIE (401 from /account/me) + valid REFRESH_COOKIE -> transparent refresh
+    client.cookies.clear()
+    client.cookies.set(web_mod.ACCESS_COOKIE, "tok_access_expired")
+    client.cookies.set(web_mod.REFRESH_COOKIE, "valid_refresh_2")
+    r2 = client.get("/api/auth/session")
+    assert r2.status_code == 200
+    assert r2.json()["authenticated"] is True
+    assert refreshed_calls == ["valid_refresh_1", "valid_refresh_2"]
+
+    # Case 3: Rejected REFRESH_COOKIE (400/401) -> clears session cookies and returns authenticated=False
+    client.cookies.clear()
+    client.cookies.set(web_mod.REFRESH_COOKIE, "bad_refresh")
+    r3 = client.get("/api/auth/session")
+    assert r3.status_code == 200
+    assert r3.json()["authenticated"] is False
+    set_cookies_3 = r3.headers.get_list("set-cookie")
+    cleared = [c for c in set_cookies_3 if "Max-Age=0" in c]
+    assert len(cleared) >= 2
+
+
+def test_html_to_text_whitespace_and_yaml_site_truncated_snippet():
+    from bidradar.sources.yaml_site import YamlSiteSource
+    from bidradar.textutil import html_to_text
+
+    raw_plain = "项目概况    江苏省   \u3000\t 招标公告   \n\n   预算金额：\u00a0\u00a0 500万元  "
+    assert html_to_text(raw_plain) == "项目概况 江苏省 招标公告\n预算金额： 500万元"
+
+    raw_html = "<div><p>第一段    多个空格\u3000文本</p><p>第二段\t\t内容</p></div>"
+    assert html_to_text(raw_html) == "第一段 多个空格 文本\n第二段 内容"
+
+    src = YamlSiteSource(
+        {
+            "id": "js",
+            "name": "江苏省公共资源交易平台",
+            "url": "https://jsggzy.jszwfw.gov.cn/api",
+            "fields": {
+                "external_id": "infoid",
+                "title": "titlenew",
+                "publish_date": "infodatepx",
+                "content": "content",
+                "url_template": "https://jsggzy.jszwfw.gov.cn{linkurl}",
+            },
+        }
+    )
+    try:
+        # Short / truncated ES snippet -> summary only, content=None so /api/detail triggers enrichment
+        t_short = src._map_item(
+            {
+                "infoid": "js-1",
+                "titlenew": "江苏省政务云采购公告",
+                "infodatepx": "2026-12-20 00:00:00",
+                "content": "项目名称：   江苏省政务云采购   预算 500万元...",
+                "linkurl": "/jyxx/003001/1.html",
+            },
+            ["%Y-%m-%d %H:%M:%S"],
+        )
+        assert t_short is not None
+        assert t_short.content is None
+        assert t_short.summary == "项目名称： 江苏省政务云采购 预算 500万元..."
+        assert t_short.amount == 5_000_000.0
+
+        # Long complete notice (>= 220 chars, no trailing ellipsis) -> keeps content
+        full_body = "一、项目基本情况：" + ("江苏省公共资源交易中心采购详细说明。" * 20)
+        t_full = src._map_item(
+            {
+                "infoid": "js-2",
+                "titlenew": "完整正文公告",
+                "infodatepx": "2026-12-20 00:00:00",
+                "content": full_body,
+                "linkurl": "/jyxx/003001/2.html",
+            },
+            ["%Y-%m-%d %H:%M:%S"],
+        )
+        assert t_full is not None
+        assert t_full.content == full_body
+        assert t_full.summary == full_body[:500]
+    finally:
+        src.close()
+
+
+def test_cli_device_flow_login_whoami_and_logout(monkeypatch, tmp_path):
+    from bidradar import cli as cli_mod
+    from bidradar import singseq_platform as sp
+
+    auth_file = tmp_path / "home_config" / "auth.json"
+    monkeypatch.setenv("BIDRADAR_AUTH_FILE", str(auth_file))
+    monkeypatch.setattr(cli_mod.time, "sleep", lambda _s: None)
+
+    poll_state = {"calls": 0}
+
+    monkeypatch.setattr(
+        cli_mod,
+        "start_device_authorization",
+        lambda **kwargs: {
+            "device_code": "dev_cli_1",
+            "user_code": "BRDR-9988",
+            "verification_uri": "https://platform.singseq.com/device",
+            "expires_in": 300,
+            "interval": 1,
+        },
+    )
+
+    def fake_poll(**kwargs):
+        poll_state["calls"] += 1
+        if poll_state["calls"] == 1:
+            raise sp.PlatformAPIError(400, "authorization_pending", payload={"error": "authorization_pending"})
+        return {
+            "access_token": "cli_access_1",
+            "refresh_token": "cli_refresh_1",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        }
+
+    def fake_me(**kwargs):
+        if kwargs["access_token"] == "cli_access_1":
+            return {"id": "u_cli_1", "name": "CLI工程师", "email": "cli@singseq.com", "subject_id": "sub_cli"}
+        if kwargs["access_token"] == "cli_access_expired":
+            raise sp.PlatformAPIError(401, "expired")
+        if kwargs["access_token"] == "cli_access_2":
+            return {"id": "u_cli_1", "name": "CLI工程师", "email": "cli@singseq.com", "subject_id": "sub_cli"}
+        raise sp.PlatformAPIError(401, "unauthorized")
+
+    monkeypatch.setattr(cli_mod, "poll_device_token", fake_poll)
+    monkeypatch.setattr(cli_mod, "fetch_account_me", fake_me)
+    monkeypatch.setattr(
+        cli_mod,
+        "fetch_usage_balance",
+        lambda **kwargs: [{"metric": "watch_scan", "remaining": 88}],
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "refresh_oauth_token",
+        lambda **kwargs: {
+            "access_token": "cli_access_2",
+            "refresh_token": "cli_refresh_2",
+            "expires_in": 3600,
+        },
+    )
+    revoked = []
+    monkeypatch.setattr(cli_mod, "revoke_oauth_token", lambda **kwargs: revoked.append(kwargs["token"]) or True)
+
+    runner = CliRunner()
+
+    # 1. bidradar login --no-browser
+    login_res = runner.invoke(cli_app, ["login", "--no-browser"])
+    assert login_res.exit_code == 0, login_res.stdout
+    assert "BRDR-9988" in login_res.stdout
+    assert "CLI工程师" in login_res.stdout
+    assert auth_file.exists()
+    saved = json.loads(auth_file.read_text(encoding="utf-8"))
+    assert saved["access_token"] == "cli_access_1"
+    assert saved["refresh_token"] == "cli_refresh_1"
+
+    # 2. bidradar whoami --json (with expired access token -> triggers transparent refresh)
+    saved["access_token"] = "cli_access_expired"
+    auth_file.write_text(json.dumps(saved), encoding="utf-8")
+    who_res = runner.invoke(cli_app, ["whoami", "--json"])
+    assert who_res.exit_code == 0, who_res.stdout
+    who_data = json.loads(who_res.stdout)
+    assert who_data["authenticated"] is True
+    assert who_data["user"]["display_name"] == "CLI工程师"
+    assert who_data["balance"][0]["remaining"] == 88
+    refreshed_saved = json.loads(auth_file.read_text(encoding="utf-8"))
+    assert refreshed_saved["access_token"] == "cli_access_2"
+
+    # 3. bidradar logout revokes refresh token & removes file
+    out_res = runner.invoke(cli_app, ["logout"])
+    assert out_res.exit_code == 0, out_res.stdout
+    assert revoked == ["cli_refresh_2"]
+    assert not auth_file.exists()
+
+
+def test_design_tokens_mobile_cascade_and_watch_dedupe_guards(client):
+    css = client.get("/static/styles.css").text
+    html = client.get("/").text
+    js = client.get("/static/app.js").text
+    fav = client.get("/favicon.ico").text
+
+    # DESIGN.md color tokens & monospace tabular-nums
+    for token in ("#FBFCFD", "#11182C", "#154571", "#4E6F8A", "#D0D6DD", "#494752", "#717377"):
+        assert token in css
+    assert "JetBrains Mono" in css
+    assert "#154571" in fav
+    assert "%23154571" in html
+
+    # Mobile cascade: no min-height: 36px rule AFTER @media (max-width: 640px)
+    mobile_idx = css.index("@media (max-width: 640px)")
+    assert "min-height: 36px" not in css[mobile_idx:]
+    assert "min-height: 44px" in css[mobile_idx:]
+
+    # Watch deduplication & cloud hydration
+    assert "seenHitIds" in js
+    assert "hydrateCloudWatches" in js
+    assert "watch-storage-note" in html

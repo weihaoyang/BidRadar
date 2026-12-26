@@ -372,6 +372,9 @@ def initiate_device_authorization(
     )
 
 
+start_device_authorization = initiate_device_authorization
+
+
 def poll_device_token(
     *,
     base_url: str,

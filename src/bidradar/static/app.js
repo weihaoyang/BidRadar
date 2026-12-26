@@ -195,6 +195,47 @@
     return `${window.location.pathname || "/"}${window.location.search || ""}`;
   }
 
+  function updateWatchStorageNote() {
+    const note = document.getElementById("watch-storage-note");
+    if (!note) return;
+    if (state.auth?.authenticated) {
+      note.textContent = "已登录奇点序列统一账号 · 监控规则已启用云端同步，并保留当前浏览器本地缓存。";
+    } else {
+      note.textContent = "当前未登录 · 监控规则仅保存在本机浏览器本地（不落云端）；登录奇点序列统一账号可云端同步，也可随时导出 JSON 备份。";
+    }
+  }
+
+  async function hydrateCloudWatches() {
+    if (!state.auth?.authenticated) return;
+    try {
+      const res = await fetch("/api/watches", { credentials: "same-origin" });
+      if (!res.ok) return;
+      const data = await res.json();
+      const cloudWatches = Array.isArray(data.watches) ? data.watches : [];
+      if (!cloudWatches.length) return;
+      const byName = new Map(state.watches.map((w) => [w.name, w]));
+      cloudWatches.forEach((cw) => {
+        if (!cw || typeof cw.name !== "string" || !cw.name.trim()) return;
+        byName.set(cw.name.trim(), {
+          name: cw.name.trim(),
+          keywords: Array.isArray(cw.keywords) ? cw.keywords.map(String) : [],
+          regions: Array.isArray(cw.regions) ? cw.regions.map(String) : [],
+          sources: Array.isArray(cw.sources) ? cw.sources.map(String) : [],
+          exclude: Array.isArray(cw.exclude) ? cw.exclude.map(String) : [],
+          min_amount: Math.max(0, Number(cw.min_amount) || 0),
+          enabled: cw.enabled !== false,
+        });
+      });
+      state.watches = Array.from(byName.values());
+      saveStorage(WATCHES_KEY, state.watches);
+      updateCounts();
+      renderWatches();
+      renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
+    } catch {
+      // Keep local watches on network error
+    }
+  }
+
   function renderAuthSlot() {
     const slot = document.getElementById("auth-slot");
     if (!slot) return;
@@ -247,6 +288,7 @@
       loginLink.textContent = "奇点序列统一账号";
       slot.appendChild(loginLink);
     }
+    updateWatchStorageNote();
   }
 
   async function loadAuthSession() {
@@ -269,6 +311,9 @@
       // Keep default unauthenticated state
     }
     renderAuthSlot();
+    if (state.auth?.authenticated) {
+      await hydrateCloudWatches();
+    }
   }
 
   // ---- Load Sources ----
@@ -837,14 +882,31 @@
         return;
       }
 
+      const seenHitIds = new Set();
+      let totalMatched = 0;
+      let hasPreviewCap = false;
+
       runs.forEach((run) => {
+        const matchedCount = Number(run.matched || 0);
+        const previewTenders = run.tenders || [];
+        totalMatched += matchedCount;
+        if (matchedCount > previewTenders.length) {
+          hasPreviewCap = true;
+        }
+        const capNote = matchedCount > previewTenders.length
+          ? ` <span class="muted-text">（预览前 ${previewTenders.length} 条）</span>`
+          : "";
         const group = document.createElement("div");
         group.className = "watch-hit-group";
-        group.innerHTML = `<strong>${escapeHtml(run.watch)}</strong> · 命中 <span class="pill pill-live">${run.matched} 条</span>`;
+        group.innerHTML = `<strong>${escapeHtml(run.watch)}</strong> · 命中 <span class="pill pill-live">${matchedCount} 条</span>${capNote}`;
         const ul = document.createElement("ul");
         ul.className = "watch-hit-list";
-        (run.tenders || []).forEach((t) => {
-          state.lastWatchHits.push(t);
+        previewTenders.forEach((t) => {
+          const hitKey = String(t.id || `${t.source || ""}:${t.title || ""}`);
+          if (!seenHitIds.has(hitKey)) {
+            seenHitIds.add(hitKey);
+            state.lastWatchHits.push(t);
+          }
           const li = document.createElement("li");
           const linkBtn = document.createElement("button");
           linkBtn.type = "button";
@@ -854,7 +916,7 @@
           li.appendChild(linkBtn);
           ul.appendChild(li);
         });
-        if (!(run.tenders || []).length) {
+        if (!previewTenders.length) {
           const empty = document.createElement("p");
           empty.className = "muted-text";
           empty.textContent = "该规则在当前时间窗口内暂无命中。";
@@ -864,7 +926,13 @@
         }
         content.appendChild(group);
       });
-      showToast(`监控扫描完成，共命中 ${state.lastWatchHits.length} 条标讯`);
+      if (hasPreviewCap) {
+        showToast(`监控扫描完成，规则累计命中 ${totalMatched} 条（去重预览 ${state.lastWatchHits.length} 条，每条规则最多预览 25 条）`);
+      } else if (totalMatched !== state.lastWatchHits.length) {
+        showToast(`监控扫描完成，规则累计命中 ${totalMatched} 条（去重后 ${state.lastWatchHits.length} 条标讯）`);
+      } else {
+        showToast(`监控扫描完成，共命中 ${totalMatched} 条标讯`);
+      }
     } catch (err) {
       showToast(`扫描失败: ${err.message}`);
     } finally {
@@ -1059,8 +1127,10 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(rule),
         }).catch(() => {});
+        showToast(`已保存监控规则并同步云端：${rule.name}`);
+      } else {
+        showToast(`已保存监控规则到浏览器本地：${rule.name}`);
       }
-      showToast(`已保存监控规则：${rule.name}`);
     });
 
     document.getElementById("run-watches-btn").addEventListener("click", () => runWatches());

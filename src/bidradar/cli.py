@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
+import webbrowser
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich import box
@@ -13,6 +16,18 @@ from rich.table import Table
 from .config import db_path, load_config
 from .db import Store
 from .engine import Engine, sleep_with_notice
+from .singseq_platform import (
+    PlatformAPIError,
+    PlatformContractError,
+    fetch_account_me,
+    fetch_usage_balance,
+    plans_url,
+    poll_device_token,
+    refresh_oauth_token,
+    resolve_platform_config,
+    revoke_oauth_token,
+    start_device_authorization,
+)
 
 app = typer.Typer(
     name="bidradar",
@@ -30,6 +45,47 @@ console = Console(
 
 def _engine() -> Engine:
     return Engine()
+
+
+def _auth_file_path() -> Path:
+    override = os.getenv("BIDRADAR_AUTH_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".config" / "bidradar" / "auth.json"
+
+
+def _load_cli_auth() -> dict[str, Any] | None:
+    path = _auth_file_path()
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _save_cli_auth(data: dict[str, Any]) -> Path:
+    path = _auth_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def _clear_cli_auth() -> bool:
+    path = _auth_file_path()
+    if path.exists():
+        path.unlink()
+        return True
+    return False
 
 
 def _print_tenders(tenders: list[dict] | list, as_json: bool = False) -> None:
@@ -435,6 +491,230 @@ def doctor() -> None:
             table.add_row(name, "[red]FAIL[/red]", f"{elapsed:.2f}s", str(exc)[:120])
     console.print(table)
     engine.close()
+
+
+@app.command()
+def login(
+    no_browser: bool = typer.Option(False, "--no-browser", help="不自动打开系统浏览器"),
+    timeout: int = typer.Option(300, "--timeout", help="等待授权超时秒数"),
+) -> None:
+    """通过奇点序列统一平台 RFC 8628 Device Flow 登录 CLI 账号。"""
+    try:
+        cfg = resolve_platform_config()
+        device = start_device_authorization(
+            base_url=cfg.base_url,
+            client_id=cfg.client_id,
+            scopes=cfg.scopes,
+        )
+    except (PlatformContractError, PlatformAPIError) as exc:
+        console.print(f"[red]发起设备授权失败[/red]: {exc}")
+        raise typer.Exit(1)
+
+    device_code = str(device.get("device_code") or "")
+    user_code = str(device.get("user_code") or "")
+    verify_uri = str(device.get("verification_uri_complete") or device.get("verification_uri") or "")
+    interval = max(int(device.get("interval") or 5), 1)
+    expires_in = min(max(int(device.get("expires_in") or timeout), 10), max(timeout, 10))
+    if not device_code or not user_code:
+        console.print("[red]统一平台未返回有效的 device_code / user_code。[/red]")
+        raise typer.Exit(1)
+
+    console.print("[bold cyan]奇点序列统一账号设备登录 (RFC 8628)[/bold cyan]")
+    console.print(f"授权页面: [underline]{verify_uri}[/underline]")
+    console.print(f"设备验证码: [bold green]{user_code}[/bold green]")
+    if not no_browser and verify_uri:
+        try:
+            webbrowser.open(verify_uri)
+        except Exception:
+            pass
+
+    deadline = time.monotonic() + expires_in
+    tokens: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
+        try:
+            tokens = poll_device_token(
+                base_url=cfg.base_url,
+                client_id=cfg.client_id,
+                device_code=device_code,
+            )
+            break
+        except PlatformAPIError as exc:
+            err_code = ""
+            if isinstance(exc.payload, dict):
+                err_code = str(exc.payload.get("error") or "").strip().lower()
+            if err_code == "authorization_pending":
+                time.sleep(interval)
+                continue
+            if err_code == "slow_down":
+                interval += 5
+                time.sleep(interval)
+                continue
+            if err_code in ("access_denied", "expired_token"):
+                console.print(f"[red]设备授权未完成[/red]: {err_code}")
+                raise typer.Exit(1)
+            console.print(f"[red]轮询授权令牌失败[/red]: {exc}")
+            raise typer.Exit(1)
+
+    if not tokens or not tokens.get("access_token"):
+        console.print("[red]设备授权已超时，请重新执行 bidradar login。[/red]")
+        raise typer.Exit(1)
+
+    access_token = str(tokens["access_token"])
+    try:
+        account = fetch_account_me(base_url=cfg.base_url, access_token=access_token)
+    except PlatformAPIError as exc:
+        console.print(f"[red]校验统一账号信息失败[/red]: {exc}")
+        raise typer.Exit(1)
+
+    saved_path = _save_cli_auth(
+        {
+            "access_token": access_token,
+            "refresh_token": str(tokens.get("refresh_token") or ""),
+            "token_type": str(tokens.get("token_type") or "Bearer"),
+            "expires_in": int(tokens.get("expires_in") or 3600),
+            "saved_at": int(time.time()),
+            "base_url": cfg.base_url,
+            "client_id": cfg.client_id,
+            "product_code": cfg.product_code,
+            "user": {
+                "id": account.get("id"),
+                "name": account.get("name"),
+                "email": account.get("email"),
+                "subject_id": account.get("subject_id"),
+            },
+        }
+    )
+    display_name = account.get("name") or account.get("email") or account.get("id")
+    console.print(f"[green]登录成功[/green] 欢迎，{display_name}")
+    console.print(f"[dim]凭据已安全保存至 {saved_path} (权限 0600)[/dim]")
+
+
+@app.command()
+def whoami(
+    as_json: bool = typer.Option(False, "--json", help="输出 JSON"),
+) -> None:
+    """查看当前已登录的奇点序列统一账号与配额余额。"""
+    auth = _load_cli_auth()
+    cfg = resolve_platform_config()
+    if not auth or (not auth.get("access_token") and not auth.get("refresh_token")):
+        if as_json:
+            console.print_json(data={"authenticated": False, "product_code": cfg.product_code})
+        else:
+            console.print("[yellow]尚未登录奇点序列统一账号，请先运行 bidradar login。[/yellow]")
+        raise typer.Exit(1)
+
+    base_url = str(auth.get("base_url") or cfg.base_url)
+    client_id = str(auth.get("client_id") or cfg.client_id)
+    product_code = str(auth.get("product_code") or cfg.product_code)
+    access_token = str(auth.get("access_token") or "")
+    refresh_token = str(auth.get("refresh_token") or "")
+
+    account: dict[str, Any] | None = None
+    if access_token:
+        try:
+            account = fetch_account_me(base_url=base_url, access_token=access_token)
+        except PlatformAPIError as exc:
+            if exc.status != 401:
+                console.print(f"[red]查询统一账号失败[/red]: {exc}")
+                raise typer.Exit(1)
+
+    if account is None and refresh_token:
+        try:
+            tokens = refresh_oauth_token(
+                base_url=base_url,
+                client_id=client_id,
+                refresh_token=refresh_token,
+            )
+            access_token = str(tokens.get("access_token") or "")
+            new_refresh = str(tokens.get("refresh_token") or refresh_token)
+            if not access_token:
+                raise PlatformAPIError(502, "统一平台未返回有效的访问令牌。")
+            account = fetch_account_me(base_url=base_url, access_token=access_token)
+            _save_cli_auth(
+                {
+                    **auth,
+                    "access_token": access_token,
+                    "refresh_token": new_refresh,
+                    "expires_in": int(tokens.get("expires_in") or 3600),
+                    "saved_at": int(time.time()),
+                    "user": {
+                        "id": account.get("id"),
+                        "name": account.get("name"),
+                        "email": account.get("email"),
+                        "subject_id": account.get("subject_id"),
+                    },
+                }
+            )
+        except PlatformAPIError as exc:
+            if exc.status in (400, 401):
+                _clear_cli_auth()
+            console.print(f"[yellow]登录会话已失效，请重新执行 bidradar login。[/yellow] ({exc})")
+            raise typer.Exit(1)
+
+    if account is None:
+        console.print("[yellow]登录会话已失效，请重新执行 bidradar login。[/yellow]")
+        raise typer.Exit(1)
+
+    try:
+        balance = fetch_usage_balance(
+            base_url=base_url,
+            access_token=access_token,
+            product_code=product_code,
+        )
+    except PlatformAPIError:
+        balance = []
+
+    payload = {
+        "authenticated": True,
+        "user": {
+            "user_id": account.get("id"),
+            "display_name": account.get("name"),
+            "email": account.get("email"),
+            "subject_id": account.get("subject_id"),
+        },
+        "product_code": product_code,
+        "balance": balance,
+        "plans_url": plans_url(base_url, product_code, subject_id=account.get("subject_id")),
+    }
+    if as_json:
+        console.print_json(data=payload)
+        return
+
+    console.print(
+        f"[green]已登录[/green] {account.get('name') or account.get('id')} "
+        f"({account.get('email') or '无邮箱'})"
+    )
+    console.print(f"用户 ID: {account.get('id')} | 产品: {product_code}")
+    if balance:
+        for item in balance:
+            console.print(f"- 配额 {item.get('metric')}: 剩余 {item.get('remaining')}")
+    console.print(f"方案与账单: {payload['plans_url']}")
+
+
+@app.command()
+def logout() -> None:
+    """撤销当前 CLI 令牌并删除本地凭据文件。"""
+    auth = _load_cli_auth()
+    cfg = resolve_platform_config()
+    if auth:
+        base_url = str(auth.get("base_url") or cfg.base_url)
+        client_id = str(auth.get("client_id") or cfg.client_id)
+        refresh_token = str(auth.get("refresh_token") or "")
+        access_token = str(auth.get("access_token") or "")
+        token_to_revoke = refresh_token or access_token
+        hint = "refresh_token" if refresh_token else "access_token"
+        if token_to_revoke:
+            revoke_oauth_token(
+                base_url=base_url,
+                client_id=client_id,
+                token=token_to_revoke,
+                token_type_hint=hint,
+            )
+    removed = _clear_cli_auth()
+    if removed:
+        console.print("[green]已退出奇点序列统一账号并清除本地凭据。[/green]")
+    else:
+        console.print("[dim]当前未检测到已保存的 CLI 登录凭据。[/dim]")
 
 
 @app.command()

@@ -830,7 +830,7 @@ def create_app() -> FastAPI:
     def favicon() -> Response:
         svg = (
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-            '<rect width="64" height="64" rx="14" fill="#2563eb"/>'
+            '<rect width="64" height="64" rx="14" fill="#154571"/>'
             '<text x="32" y="42" text-anchor="middle" font-family="system-ui,sans-serif" '
             'font-size="28" font-weight="800" fill="#ffffff">BR</text></svg>'
         )
@@ -958,10 +958,60 @@ def create_app() -> FastAPI:
 
     @app.get("/api/auth/session")
     def api_auth_session_get(request: Request) -> Response:
+        secure = _is_secure_cookie(request)
         cfg = resolve_platform_config(_request_origin(request))
         access_token = _read_access_token(request)
+        refresh_token = (request.cookies.get(REFRESH_COOKIE) or "").strip()
+
+        def _try_silent_refresh() -> Response:
+            if not refresh_token:
+                return _apply_no_store(JSONResponse(content=_session_response_payload(cfg, None)))
+            try:
+                tokens = refresh_oauth_token(
+                    base_url=cfg.base_url,
+                    client_id=cfg.client_id,
+                    refresh_token=refresh_token,
+                )
+                if not tokens.get("refresh_token"):
+                    tokens = {**tokens, "refresh_token": refresh_token}
+                new_access = str(tokens.get("access_token") or "")
+                if not new_access:
+                    raise PlatformAPIError(502, "统一平台未返回有效的访问令牌。")
+                account = fetch_account_me(base_url=cfg.base_url, access_token=new_access)
+                try:
+                    balance = fetch_usage_balance(
+                        base_url=cfg.base_url,
+                        access_token=new_access,
+                        product_code=cfg.product_code,
+                    )
+                except PlatformAPIError:
+                    balance = []
+                response = JSONResponse(
+                    content=_session_response_payload(cfg, account, balance=balance)
+                )
+                _apply_no_store(response)
+                _set_session_cookies(response, tokens, secure=secure)
+                return response
+            except PlatformAPIError as exc:
+                if exc.status in (400, 401):
+                    response = JSONResponse(content=_session_response_payload(cfg, None))
+                    _apply_no_store(response)
+                    _clear_session_cookies(response, secure=secure)
+                    return response
+                status_code = 503 if exc.status >= 500 else exc.status
+                return _apply_no_store(
+                    JSONResponse(
+                        status_code=status_code,
+                        content={
+                            "detail": "统一账户服务暂时不可用。",
+                            "reason_code": "platform_account_unavailable",
+                        },
+                    )
+                )
+
         if not access_token:
-            return _apply_no_store(JSONResponse(content=_session_response_payload(cfg, None)))
+            return _try_silent_refresh()
+
         try:
             account = fetch_account_me(base_url=cfg.base_url, access_token=access_token)
             try:
@@ -977,7 +1027,7 @@ def create_app() -> FastAPI:
             )
         except PlatformAPIError as exc:
             if exc.status == 401:
-                return _apply_no_store(JSONResponse(content=_session_response_payload(cfg, None)))
+                return _try_silent_refresh()
             status_code = 503 if exc.status >= 500 else exc.status
             return _apply_no_store(
                 JSONResponse(

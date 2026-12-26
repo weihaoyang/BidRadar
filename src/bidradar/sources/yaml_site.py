@@ -259,11 +259,17 @@ class YamlSiteSource(BaseSource):
         if not title:
             return None
         content_raw = get_path(item, fields.get("content"))
-        content = html_to_text(content_raw) if content_raw else None
+        content_text = html_to_text(content_raw) if content_raw else None
+        is_truncated_snippet = bool(
+            content_text
+            and (content_text.endswith(("...", "…")) or len(content_text) < 220)
+        )
+        summary = (content_text or "")[:500] or None
+        content = None if is_truncated_snippet else content_text
         attachments_raw = get_path(item, fields.get("attachments"))
         attachments = self._parse_attachments(attachments_raw)
         url = self._build_url(item, fields)
-        amount = parse_amount(get_path(item, fields.get("amount")), title + " " + (content or ""))
+        amount = parse_amount(get_path(item, fields.get("amount")), title + " " + (content_text or ""))
         return Tender(
             source=self.id,
             external_id=str(
@@ -285,7 +291,7 @@ class YamlSiteSource(BaseSource):
             amount=amount,
             currency=str(self.config.get("currency", "CNY")),
             url=url,
-            summary=(content or "")[:500] or None,
+            summary=summary,
             content=content,
             attachments=attachments,
             raw=item,
