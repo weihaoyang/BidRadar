@@ -596,7 +596,21 @@ def whoami(
 ) -> None:
     """查看当前已登录的奇点序列统一账号与配额余额。"""
     auth = _load_cli_auth()
-    cfg = resolve_platform_config()
+    try:
+        cfg = resolve_platform_config()
+    except (PlatformContractError, PlatformAPIError) as exc:
+        if as_json:
+            console.print_json(
+                data={
+                    "authenticated": False,
+                    "error": str(exc),
+                    "reason_code": getattr(exc, "code", "platform_config_invalid"),
+                }
+            )
+        else:
+            console.print(f"[red]统一平台配置异常[/red]: {exc}")
+        raise typer.Exit(1)
+
     if not auth or (not auth.get("access_token") and not auth.get("refresh_token")):
         if as_json:
             console.print_json(data={"authenticated": False, "product_code": cfg.product_code})
@@ -614,15 +628,19 @@ def whoami(
     if access_token:
         try:
             account = fetch_account_me(base_url=base_url, access_token=access_token)
-        except PlatformAPIError as exc:
-            if exc.status != 401:
+        except (PlatformContractError, PlatformAPIError) as exc:
+            if not (isinstance(exc, PlatformAPIError) and exc.status == 401):
                 if as_json:
                     console.print_json(
                         data={
                             "authenticated": False,
                             "product_code": product_code,
                             "error": str(exc),
-                            "reason_code": "platform_account_unavailable",
+                            "reason_code": (
+                                exc.code
+                                if isinstance(exc, PlatformContractError)
+                                else "platform_account_unavailable"
+                            ),
                         }
                     )
                 else:
@@ -656,20 +674,28 @@ def whoami(
                     },
                 }
             )
-        except PlatformAPIError as exc:
-            if exc.status in (400, 401):
+        except (PlatformContractError, PlatformAPIError) as exc:
+            if isinstance(exc, PlatformAPIError) and exc.status in (400, 401):
                 _clear_cli_auth()
             if as_json:
+                reason_code = (
+                    exc.code
+                    if isinstance(exc, PlatformContractError)
+                    else ("session_expired" if exc.status in (400, 401) else "refresh_failed")
+                )
                 console.print_json(
                     data={
                         "authenticated": False,
                         "product_code": product_code,
                         "error": str(exc),
-                        "reason_code": "session_expired" if exc.status in (400, 401) else "refresh_failed",
+                        "reason_code": reason_code,
                     }
                 )
             else:
-                console.print(f"[yellow]登录会话已失效，请重新执行 bidradar login。[/yellow] ({exc})")
+                if isinstance(exc, PlatformContractError):
+                    console.print(f"[red]统一平台配置异常[/red]: {exc}")
+                else:
+                    console.print(f"[yellow]登录会话已失效，请重新执行 bidradar login。[/yellow] ({exc})")
             raise typer.Exit(1)
 
     if account is None:
@@ -691,7 +717,7 @@ def whoami(
             access_token=access_token,
             product_code=product_code,
         )
-    except PlatformAPIError:
+    except (PlatformContractError, PlatformAPIError):
         balance = []
 
     payload = {
@@ -725,7 +751,11 @@ def whoami(
 def logout() -> None:
     """撤销当前 CLI 令牌并删除本地凭据文件。"""
     auth = _load_cli_auth()
-    cfg = resolve_platform_config()
+    try:
+        cfg = resolve_platform_config()
+    except (PlatformContractError, PlatformAPIError) as exc:
+        console.print(f"[red]统一平台配置异常[/red]: {exc}")
+        raise typer.Exit(1)
     if auth:
         base_url = str(auth.get("base_url") or cfg.base_url)
         client_id = str(auth.get("client_id") or cfg.client_id)
@@ -734,12 +764,16 @@ def logout() -> None:
         token_to_revoke = refresh_token or access_token
         hint = "refresh_token" if refresh_token else "access_token"
         if token_to_revoke:
-            revoke_oauth_token(
-                base_url=base_url,
-                client_id=client_id,
-                token=token_to_revoke,
-                token_type_hint=hint,
-            )
+            try:
+                revoke_oauth_token(
+                    base_url=base_url,
+                    client_id=client_id,
+                    token=token_to_revoke,
+                    token_type_hint=hint,
+                )
+            except (PlatformContractError, PlatformAPIError) as exc:
+                console.print(f"[red]撤销统一账号令牌失败[/red]: {exc}")
+                raise typer.Exit(1)
     removed = _clear_cli_auth()
     if removed:
         console.print("[green]已退出奇点序列统一账号并清除本地凭据。[/green]")

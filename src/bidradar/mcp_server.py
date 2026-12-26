@@ -13,8 +13,8 @@ from .engine import SOURCE_LABELS, Engine
 mcp = FastMCP(
     "bidradar",
     instructions=(
-        "招投标数据检索与监控。中国数据源：cebpub、ggzy、ccgp；"
-        "海外数据源：ted（欧盟）、sam（美国，需 SAM_API_KEY）。"
+        "招投标数据检索与监控。中国数据源：cebpub、ggzy、ccgp，以及省级平台 gd（广东）、js（江苏）、zj（浙江）；"
+        "海外数据源：ted（欧盟）、worldbank（世界银行）、sam（美国，需 SAM_API_KEY）。"
         "金额单位为元或对应币种；日期为 YYYY-MM-DD。"
     ),
 )

@@ -2066,3 +2066,111 @@ def test_round8_watch_cap_run_slice_logout_guard_single_hydrate_and_mobile_chips
     assert "bidradar whoami" in readme
     assert "bidradar logout" in readme
     assert "- [x] Web UI（FastAPI + 专业情报看板）" in readme
+
+
+def test_round9_hygiene_mcp_cli_cloud_sync_a11y_and_mobile_fold(client, tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    from typer.testing import CliRunner
+
+    from bidradar import cli as cli_mod
+    from bidradar import mcp_server as mcp_mod
+
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # 1. Public repo hygiene: zero D:/ or D:\ across README.md, opencode.example.json, .env.example
+    #    and zero hardcoded local directory path in config templates
+    for rel_name in ("README.md", "opencode.example.json", ".env.example"):
+        content = (repo_root / rel_name).read_text(encoding="utf-8")
+        assert "D:/" not in content, f"Hardcoded D:/ path found in {rel_name}"
+        assert "D:\\" not in content, f"Hardcoded D:\\ path found in {rel_name}"
+        assert "D:/投标数据获取" not in content, f"Hardcoded local dir found in {rel_name}"
+        assert "D:\\投标数据获取" not in content, f"Hardcoded local dir found in {rel_name}"
+    for tpl_name in ("opencode.example.json", ".env.example"):
+        tpl_content = (repo_root / tpl_name).read_text(encoding="utf-8")
+        assert "投标数据获取" not in tpl_content
+        assert "<path-to-BidRadar>" in tpl_content
+
+    # 2. MCP FastMCP instructions list all active sources including worldbank, gd, js, zj
+    instructions = str(getattr(mcp_mod.mcp, "instructions", "") or "")
+    for src_id in ("cebpub", "ggzy", "ccgp", "gd", "js", "zj", "ted", "worldbank", "sam"):
+        assert src_id in instructions, f"Missing source {src_id} in FastMCP instructions"
+
+    # 3. cli.py whoami & logout catch PlatformContractError cleanly (exit 1, no unhandled traceback)
+    runner = CliRunner()
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {
+                "access_token": "tok_test",
+                "refresh_token": "ref_test",
+                "base_url": "https://id.singseq.com",
+                "client_id": "0d2b0141ccf54d339c88707cd4e9f4bf",
+                "product_code": "bidradar",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BIDRADAR_AUTH_FILE", str(auth_file))
+    monkeypatch.delenv("SINGSEQ_PLATFORM_BASE_URL", raising=False)
+    monkeypatch.delenv("SINGSEQ_CLIENT_ID", raising=False)
+
+    res_whoami = runner.invoke(cli_mod.app, ["whoami"])
+    assert res_whoami.exit_code == 1
+    assert res_whoami.exception is None or isinstance(res_whoami.exception, SystemExit)
+    assert "Traceback" not in res_whoami.output
+    assert "查询统一账号失败" in res_whoami.output
+
+    res_whoami_json = runner.invoke(cli_mod.app, ["whoami", "--json"])
+    assert res_whoami_json.exit_code == 1
+    parsed_whoami = json.loads(res_whoami_json.output)
+    assert parsed_whoami["authenticated"] is False
+    assert parsed_whoami["reason_code"] == "forbidden_direct_idp_base_url"
+
+    res_logout = runner.invoke(cli_mod.app, ["logout"])
+    assert res_logout.exit_code == 1
+    assert res_logout.exception is None or isinstance(res_logout.exception, SystemExit)
+    assert "Traceback" not in res_logout.output
+    assert "撤销统一账号令牌失败" in res_logout.output
+
+    # Invalid env config in resolve_platform_config() is also caught cleanly in whoami & logout
+    monkeypatch.setenv("SINGSEQ_PLATFORM_BASE_URL", "https://id.singseq.com")
+    res_whoami_env = runner.invoke(cli_mod.app, ["whoami"])
+    assert res_whoami_env.exit_code == 1
+    assert "统一平台配置异常" in res_whoami_env.output
+
+    res_logout_env = runner.invoke(cli_mod.app, ["logout"])
+    assert res_logout_env.exit_code == 1
+    assert "统一平台配置异常" in res_logout_env.output
+
+    # 4. app.js cloud-first hydrateCloudWatches(), restore cloud sync, and / keyboard shortcut guards
+    js = client.get("/static/app.js").text
+    hydrate_start = js.index("async function hydrateCloudWatches()")
+    hydrate_end = js.index("function renderAuthSlot()", hydrate_start)
+    hydrate_block = js[hydrate_start:hydrate_end]
+    assert "const byName = new Map();" in hydrate_block
+    assert hydrate_block.index("cloudWatches.forEach") < hydrate_block.index("state.watches.forEach")
+    assert "if (byName.size >= MAX_WATCHES) return;" in hydrate_block
+
+    restore_start = js.index('restoreInput?.addEventListener("change"')
+    restore_end = js.index('window.addEventListener("keydown"', restore_start)
+    restore_block = js[restore_start:restore_end]
+    assert "importedWatches.length && state.auth?.authenticated && isDurableWatchStorage()" in restore_block
+    assert 'fetch("/api/watches"' in restore_block
+    assert 'credentials: "same-origin"' in restore_block
+
+    keydown_start = js.index('window.addEventListener("keydown"')
+    keydown_end = js.index('document.getElementById("detail-save-btn")', keydown_start)
+    keydown_block = js[keydown_start:keydown_end]
+    assert 'document.querySelector("dialog[open]")' in keydown_block
+    assert 'document.getElementById("panel-radar")' in keydown_block
+    assert 'document.getElementById("tab-radar")?.click()' in keydown_block
+
+    # 5. styles.css mobile <= 640px fold density keeps #kw-input + submit on one row & 44px targets
+    css = client.get("/static/styles.css").text
+    mobile_css = css[css.index("@media (max-width: 640px)") :]
+    assert "grid-template-columns: minmax(0, 1fr) auto;" in mobile_css
+    assert ".source-health-list {" in mobile_css
+    assert ".toolbar-actions {" in mobile_css
+    assert "min-height: 36px" not in mobile_css

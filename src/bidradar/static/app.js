@@ -278,11 +278,12 @@
       }
       const cloudWatches = Array.isArray(data.watches) ? data.watches : [];
       if (!cloudWatches.length) return;
-      const byName = new Map(state.watches.map((w) => [w.name, w]));
+      const byName = new Map();
       cloudWatches.forEach((cw) => {
         if (!cw || typeof cw.name !== "string" || !cw.name.trim()) return;
-        byName.set(cw.name.trim(), {
-          name: cw.name.trim(),
+        const name = cw.name.trim();
+        byName.set(name, {
+          name,
           keywords: Array.isArray(cw.keywords) ? cw.keywords.map(String) : [],
           regions: Array.isArray(cw.regions) ? cw.regions.map(String) : [],
           sources: Array.isArray(cw.sources) ? cw.sources.map(String) : [],
@@ -290,6 +291,12 @@
           min_amount: Math.max(0, Number(cw.min_amount) || 0),
           enabled: cw.enabled !== false,
         });
+      });
+      state.watches.forEach((lw) => {
+        if (byName.size >= MAX_WATCHES) return;
+        const name = typeof lw?.name === "string" ? lw.name.trim() : "";
+        if (!name || byName.has(name)) return;
+        byName.set(name, lw);
       });
       state.watches = Array.from(byName.values()).slice(0, MAX_WATCHES);
       saveStorage(WATCHES_KEY, state.watches);
@@ -1172,6 +1179,7 @@
         let skippedInvalidWatches = 0;
         let skippedCappedWatches = 0;
         let addedSaved = 0;
+        const importedWatches = [];
         if (Array.isArray(parsed.watches)) {
           const existingNames = new Set(
             state.watches.map((x) => String(x?.name || "").trim()).filter(Boolean)
@@ -1199,7 +1207,7 @@
               continue;
             }
             existingNames.add(trimmedName);
-            state.watches.push({
+            const importedRule = {
               name: trimmedName,
               keywords,
               regions: cleanList(w.regions),
@@ -1207,7 +1215,9 @@
               exclude: cleanList(w.exclude),
               min_amount: Math.max(0, Number(w.min_amount) || 0),
               enabled: w.enabled !== false,
-            });
+            };
+            state.watches.push(importedRule);
+            importedWatches.push(importedRule);
             addedWatches += 1;
           }
           saveStorage(WATCHES_KEY, state.watches);
@@ -1227,9 +1237,29 @@
         renderWatches();
         renderSavedTable();
         renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
+        let syncedCloudWatches = 0;
+        let failedCloudWatches = 0;
+        if (importedWatches.length && state.auth?.authenticated && isDurableWatchStorage()) {
+          for (const rule of importedWatches) {
+            try {
+              const res = await fetch("/api/watches", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(rule),
+              });
+              if (res.ok) syncedCloudWatches += 1;
+              else failedCloudWatches += 1;
+            } catch {
+              failedCloudWatches += 1;
+            }
+          }
+        }
         const skipNotes = [];
         if (skippedInvalidWatches > 0) skipNotes.push(`跳过 ${skippedInvalidWatches} 条无效规则`);
         if (skippedCappedWatches > 0) skipNotes.push(`超出 ${MAX_WATCHES} 条上限跳过 ${skippedCappedWatches} 条规则`);
+        if (syncedCloudWatches > 0) skipNotes.push(`已同步 ${syncedCloudWatches} 条至服务端`);
+        if (failedCloudWatches > 0) skipNotes.push(`${failedCloudWatches} 条服务端同步失败`);
         const skipSuffix = skipNotes.length ? `（${skipNotes.join("，")}）` : "";
         showToast(`备份导入完成：新增 ${addedWatches} 条规则、${addedSaved} 条收藏${skipSuffix}`);
       } catch (err) {
@@ -1239,9 +1269,14 @@
 
     window.addEventListener("keydown", (e) => {
       if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (document.querySelector("dialog[open]")) return;
         const tag = (e.target && e.target.tagName) || "";
-        if (!/^(INPUT|TEXTAREA|SELECT)$/.test(tag)) {
+        if (!/^(INPUT|TEXTAREA|SELECT)$/.test(tag) && !(e.target && e.target.isContentEditable)) {
           e.preventDefault();
+          const radarPanel = document.getElementById("panel-radar");
+          if (radarPanel && radarPanel.hidden) {
+            document.getElementById("tab-radar")?.click();
+          }
           const input = document.getElementById("kw-input");
           input?.focus();
           input?.select();
