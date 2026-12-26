@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import mimetypes
 import os
 import secrets
 import threading
@@ -44,6 +45,7 @@ from .singseq_platform import (
 from .textutil import contains_any
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+mimetypes.add_type("font/woff2", ".woff2")
 _SEARCH_CACHE_TTL = 300.0
 _MAX_SEARCH_CACHE_ENTRIES = 64
 _CACHE_LOCK = threading.Lock()

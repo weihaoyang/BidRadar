@@ -1111,8 +1111,10 @@ def test_design_tokens_mobile_cascade_and_watch_dedupe_guards(client):
     assert "@font-face" in css
     assert "/static/fonts/inter-latin-wght-normal.woff2" in css
     assert "/static/fonts/jetbrains-mono-latin-wght-normal.woff2" in css
-    assert client.get("/static/fonts/inter-latin-wght-normal.woff2").status_code == 200
-    assert client.get("/static/fonts/jetbrains-mono-latin-wght-normal.woff2").status_code == 200
+    f_inter = client.get("/static/fonts/inter-latin-wght-normal.woff2")
+    f_mono = client.get("/static/fonts/jetbrains-mono-latin-wght-normal.woff2")
+    assert f_inter.status_code == 200 and f_inter.headers.get("content-type") == "font/woff2"
+    assert f_mono.status_code == 200 and f_mono.headers.get("content-type") == "font/woff2"
     assert "#154571" in fav
     assert "%23154571" in html
 
