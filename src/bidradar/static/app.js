@@ -966,12 +966,13 @@
       // ignore malformed cache
     }
 
-    try {
-      await loadSources();
-    } catch {
-      showToast("公开信源列表加载缓慢，正在尝试直接拉取标讯");
-    }
-    await runSearch();
+    // Run sources & search in parallel so cold start never serializes behind /api/sources
+    await Promise.allSettled([
+      loadSources().catch(() => {
+        showToast("公开信源列表加载缓慢，正在直接拉取标讯");
+      }),
+      runSearch(),
+    ]);
   }
 
   boot();

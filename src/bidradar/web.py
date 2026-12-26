@@ -238,7 +238,7 @@ def run_radar_search(
     until: str | None = None,
     mode: str = "auto",
     limit: int = 60,
-    timeout: float = 3.5,
+    timeout: float = 2.2,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     engine = _get_engine()
