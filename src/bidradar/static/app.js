@@ -331,8 +331,12 @@
       logoutBtn.addEventListener("click", async () => {
         logoutBtn.disabled = true;
         try {
-          const res = await fetch("/api/auth/session", { method: "DELETE" });
-          const data = res.ok ? await res.json() : null;
+          const res = await fetch("/api/auth/session", {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json().catch(() => null);
           state.auth = data || {
             authenticated: false,
             user: null,
@@ -387,9 +391,6 @@
       // Keep default unauthenticated state
     }
     renderAuthSlot();
-    if (state.auth?.authenticated && isDurableWatchStorage()) {
-      await hydrateCloudWatches();
-    }
   }
 
   // ---- Load Sources ----

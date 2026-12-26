@@ -1971,3 +1971,98 @@ def test_round7_ascii_return_to_fragment_safe_error_and_frontend_hardening(clien
     assert "display: inline-flex;" in chip_block
     assert "min-width: 0;" in chip_block
     assert "overflow: hidden;" in chip_block
+
+
+def test_round8_watch_cap_run_slice_logout_guard_single_hydrate_and_mobile_chips(client, monkeypatch):
+    from pathlib import Path
+
+    from bidradar import web as web_mod
+
+    # 1. Server-side POST /api/watches enforces MAX_WATCHES = 20 for brand-new names,
+    #    while updating an existing watch name among the 20 still succeeds.
+    assert web_mod.MAX_WATCHES == 20
+    for idx in range(web_mod.MAX_WATCHES):
+        res = client.post(
+            "/api/watches",
+            json={
+                "name": f"规则-{idx:02d}",
+                "keywords": ["人工智能"],
+                "enabled": True,
+            },
+        )
+        assert res.status_code == 200, f"watch {idx} failed: {res.text}"
+
+    # 21st distinct watch MUST be rejected with HTTP 400
+    over_cap = client.post(
+        "/api/watches",
+        json={
+            "name": "规则-20-超限",
+            "keywords": ["算力"],
+            "enabled": True,
+        },
+    )
+    assert over_cap.status_code == 400
+    assert "最多支持 20 条监控规则" in over_cap.json()["detail"]
+
+    # Updating an existing watch name when already at 20 MUST succeed
+    update_existing = client.post(
+        "/api/watches",
+        json={
+            "name": "规则-00",
+            "keywords": ["人工智能", "网络安全"],
+            "enabled": True,
+        },
+    )
+    assert update_existing.status_code == 200
+    assert len(client.get("/api/watches").json()["watches"]) == 20
+
+    # 2. api_run_watches slices DB-stored watches to [:20] even if >20 exist in SQLite
+    engine = web_mod._get_engine()
+    try:
+        for extra in range(20, 23):
+            engine.store.add_watch(name=f"直接入库-{extra}", keywords=["算力"], enabled=True)
+        assert len(engine.store.list_watches()) == 23
+    finally:
+        engine.close()
+
+    run_res = client.post("/api/watches/run", json={"mode": "fallback", "days": 14})
+    assert run_res.status_code == 200
+    runs = run_res.json()["runs"]
+    assert len(runs) == 20
+
+    # 3. app.js guards non-2xx logout BEFORE clearing state.auth and only hydrates cloud watches once
+    js = client.get("/static/app.js").text
+    logout_start = js.index('logoutBtn.addEventListener("click"')
+    logout_end = js.index("slot.append(chip, plansLink, logoutBtn);", logout_start)
+    logout_block = js[logout_start:logout_end]
+    assert 'credentials: "same-origin"' in logout_block
+    assert "if (!res.ok) throw new Error(`HTTP ${res.status}`);" in logout_block
+    assert logout_block.index("if (!res.ok) throw new Error(`HTTP ${res.status}`);") < logout_block.index("state.auth =")
+    assert logout_block.index("if (!res.ok) throw new Error(`HTTP ${res.status}`);") < logout_block.index("已退出奇点序列统一账号")
+
+    # hydrateCloudWatches() called once (in boot()), NOT inside loadAuthSession()
+    load_auth_start = js.index("async function loadAuthSession()")
+    load_auth_end = js.index("async function loadSources()", load_auth_start)
+    load_auth_block = js[load_auth_start:load_auth_end]
+    assert "hydrateCloudWatches(" not in load_auth_block
+    assert js.count("await hydrateCloudWatches();") == 1
+
+    # 4. styles.css mobile <= 640px single-row horizontal scrollable .quick-chips
+    css = client.get("/static/styles.css").text
+    mobile_css = css[css.index("@media (max-width: 640px)") :]
+    assert ".quick-chips {" in mobile_css
+    assert "flex-wrap: nowrap;" in mobile_css
+    assert "overflow-x: auto;" in mobile_css
+    assert ".quick-chips .chip" in mobile_css
+    assert "flex: 0 0 auto;" in mobile_css
+
+    # 5. README.md reflects v1.1.0 reality without hardcoded local developer path
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    assert "D:\\投标数据获取" not in readme
+    assert "D:/投标数据获取" not in readme
+    assert "https://bidradar-eight.vercel.app" in readme
+    assert "worldbank" in readme
+    assert "bidradar login" in readme
+    assert "bidradar whoami" in readme
+    assert "bidradar logout" in readme
+    assert "- [x] Web UI（FastAPI + 专业情报看板）" in readme

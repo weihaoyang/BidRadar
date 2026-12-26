@@ -154,6 +154,9 @@ class ExportRequest(BaseModel):
     rows: list[dict[str, Any]] | None = Field(default=None, max_length=1000)
 
 
+MAX_WATCHES = 20
+
+
 class WatchRuleIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     keywords: list[str] = Field(default_factory=list)
@@ -202,7 +205,7 @@ class WatchPatchIn(BaseModel):
 
 
 class WatchRunRequest(BaseModel):
-    watches: list[WatchRuleIn] | None = Field(default=None, max_length=20)
+    watches: list[WatchRuleIn] | None = Field(default=None, max_length=MAX_WATCHES)
     mode: str = "auto"
     days: int = Field(default=14, ge=0, le=365)
 
@@ -1633,8 +1636,16 @@ def create_app() -> FastAPI:
             owner_id = str(user["user_id"])
         engine = _get_engine()
         try:
+            watch_name = rule.name.strip()
+            existing_watches = engine.store.list_watches(owner_id=owner_id)
+            existing_names = {str(w.get("name") or "") for w in existing_watches}
+            if watch_name not in existing_names and len(existing_watches) >= MAX_WATCHES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"最多支持 {MAX_WATCHES} 条监控规则，请先删除或编辑已有规则",
+                )
             watch_id = engine.store.add_watch(
-                name=rule.name.strip(),
+                name=watch_name,
                 keywords=rule.keywords,
                 regions=rule.regions,
                 sources=rule.sources,
@@ -1717,7 +1728,7 @@ def create_app() -> FastAPI:
             try:
                 watches = [
                     w for w in engine.store.list_watches(owner_id=owner_id) if w.get("enabled", True)
-                ]
+                ][:MAX_WATCHES]
             finally:
                 engine.close()
 

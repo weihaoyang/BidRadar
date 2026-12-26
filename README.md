@@ -1,8 +1,9 @@
-# BidRadar · 招投标数据获取（CLI + MCP）
+# BidRadar · 招投标数据获取（Web UI + CLI + MCP）
 
-中国 + 海外公开招投标数据的统一入口。一个 SQLite 库、一套字段、一个 CLI、一个 MCP Server，覆盖：
+中国 + 海外公开招投标数据的统一入口（v1.1.0）。提供 **FastAPI 专业情报看板（Web UI）**、**奇点序列统一账号登录（OAuth2 PKCE + RFC 8628 Device Flow）**、**Windows 单文件 `.exe`**、**SQLite 统一存储**、**Typer CLI** 与 **MCP Server**，覆盖：
 
-- **实时搜索**：按关键词跨源检索
+- **在线 Web UI 情报看板**：[https://bidradar-eight.vercel.app](https://bidradar-eight.vercel.app)（免配置直连公开源，支持奇点序列统一账号登录与云端监控规则同步）
+- **实时搜索**：按关键词、地区、金额与日期窗口跨源检索
 - **每日增量**：定时抓新增标讯
 - **准实时监控**：轮询 + 关键词/地区/金额过滤 + Webhook 推送
 - **一次性全量导出**：CSV / JSON / JSONL / Excel
@@ -56,6 +57,7 @@
 | `ggzy` | 全国公共资源交易平台 | 公开 JSON 接口 `getTradList` | 工程建设、政府采购、土地/矿业/产权等；2019 年至今 | 实测稳定；高频会触发验证码，需控制频率 |
 | `ccgp` | 中国政府采购网 | HTML 检索 `bxsearch` | 政府采购公告、中标公告、更正公告 | 限流严格，默认关闭；开启后 5 秒间隔，失败会跳过 |
 | `ted` | EU TED | 官方 REST API `POST /v3/notices/search` | 欧盟及欧洲经济区招标 | 无需 Key |
+| `worldbank` | World Bank Procurement | 官方公开采购 API | 世界银行全球公开采购与国际竞标公告 | 无需 Key，开箱可用 |
 | `sam` | US SAM.gov | 官方 REST API `opportunities/v2/search` | 美国联邦合同机会 | 需要免费 `SAM_API_KEY` |
 | `searxng` | SearXNG（可选） | 自建实例 JSON API | 全网发现/补充未接入的站点 | 需要 `SEARXNG_URL`，默认关闭 |
 | `gd` | 广东省公共资源交易平台 | `search/v2/items` JSON 接口 | 广东全省交易公告 | YAML 配置：`sites/gd.yaml` |
@@ -68,12 +70,26 @@
 
 ## 3. 快速开始
 
+### 方式 A：在线 Web UI（零安装）
+
+直接访问在线部署版本：**[https://bidradar-eight.vercel.app](https://bidradar-eight.vercel.app)**
+
+- 免登录即可实时跨源检索中国与海外公开标讯、按金额/地区/日期筛选并导出 CSV / JSON / JSONL / Excel。
+- 点击右上角「奇点序列统一账号」通过标准 OAuth2 S256 PKCE 登录后，可关联统一账号并同步监控规则。
+
+### 方式 B：Windows 可执行程序（`.exe`）
+
+前往 [GitHub Releases](https://github.com/weihaoyang/BidRadar/releases) 下载最新 v1.1.0 Windows `.exe` 发布包，解压即可在命令行运行，无需预装 Python 环境。
+
+### 方式 C：源码安装（Python 3.11+）
+
 要求：Python 3.11+（推荐 3.12/3.13），Windows / macOS / Linux。
 
 ```powershell
-cd D:\投标数据获取
+git clone https://github.com/weihaoyang/BidRadar.git
+cd ./BidRadar
 
-# 1) 安装（uv 已在本机可用）
+# 1) 安装（推荐使用 uv）
 uv venv
 uv pip install -e .
 
@@ -86,16 +102,19 @@ Copy-Item .env.example .env
 # 3) 连通性自检
 uv run bidradar doctor
 
-# 4) 实时搜索
+# 4) 启动本地 Web UI（FastAPI 情报看板）
+uv run uvicorn bidradar.web:app --host 127.0.0.1 --port 8000
+
+# 5) 实时搜索
 uv run bidradar search "信息化" -d 7 -n 20
 
-# 5) 每日增量（读取 config.yaml 里的 keywords）
+# 6) 每日增量（读取 config.yaml 里的 keywords）
 uv run bidradar sync -d 1
 
-# 5.1) 历史回填（一次性全量导出前使用；按月切片）
+# 6.1) 历史回填（一次性全量导出前使用；按月切片）
 uv run bidradar backfill -k "信息化" --start 2025-01-01 --end 2025-12-31 --max-pages 50
 
-# 6) 导出 Excel
+# 7) 导出 Excel
 uv run bidradar export -f xlsx -o exports/信息化标讯.xlsx
 ```
 
@@ -125,6 +144,9 @@ bidradar watch add ...                新增监控规则
 bidradar watch list                   查看监控规则
 bidradar watch run                    执行监控并推送
 bidradar daemon --interval 300        准实时轮询（同步 + 监控）
+bidradar login                        通过奇点序列统一账号登录 CLI（RFC 8628 Device Flow）
+bidradar whoami                       查看当前已登录的奇点序列统一账号与配额余额
+bidradar logout                       撤销当前 CLI 令牌并清除本地凭据
 bidradar mcp                          启动 MCP Server（stdio）
 ```
 
@@ -152,7 +174,7 @@ uv run bidradar daemon --interval 300
 
 ```powershell
 schtasks /Create /TN "BidRadar Daily" `
-  /TR "D:\投标数据获取\.venv\Scripts\bidradar.exe sync -d 1" `
+  /TR "<path-to-BidRadar>\.venv\Scripts\bidradar.exe sync -d 1" `
   /SC DAILY /ST 08:00
 ```
 
@@ -169,7 +191,7 @@ Linux/macOS 用 cron：
 先确保已安装：
 
 ```powershell
-cd D:\投标数据获取
+cd <path-to-BidRadar>
 uv venv
 uv pip install -e .
 ```
@@ -183,13 +205,13 @@ uv pip install -e .
     "bidradar": {
       "type": "local",
       "command": [
-        "D:/投标数据获取/.venv/Scripts/python.exe",
+        "<path-to-BidRadar>/.venv/Scripts/python.exe",
         "-m",
         "bidradar.mcp_server"
       ],
       "enabled": true,
       "environment": {
-        "BIDRADAR_CONFIG": "D:/投标数据获取/config.yaml"
+        "BIDRADAR_CONFIG": "<path-to-BidRadar>/config.yaml"
       }
     }
   }
@@ -226,10 +248,10 @@ Claude Desktop 的 `claude_desktop_config.json`：
 {
   "mcpServers": {
     "bidradar": {
-      "command": "D:/投标数据获取/.venv/Scripts/python.exe",
+      "command": "<path-to-BidRadar>/.venv/Scripts/python.exe",
       "args": ["-m", "bidradar.mcp_server"],
       "env": {
-        "BIDRADAR_CONFIG": "D:/投标数据获取/config.yaml"
+        "BIDRADAR_CONFIG": "<path-to-BidRadar>/config.yaml"
       }
     }
   }
@@ -395,13 +417,17 @@ src/bidradar/
   engine.py          多源编排、增量同步、监控执行
   detail.py          详情抓取：ccgp HTTP、cebpub/SPA 走 Crawl4AI
   notify.py          Webhook（飞书/企微/钉钉/Slack/Discord）
-  cli.py             Typer CLI
+  cli.py             Typer CLI（含 login / whoami / logout 设备流登录）
+  web.py             FastAPI Web UI + BFF 统一账号认证接口
+  singseq_platform.py 奇点序列统一平台 OAuth2 PKCE / Device Flow 客户端
   mcp_server.py      FastMCP Server
+  static/            Web UI 静态资源（HTML / CSS / JS / 自托管字体）
   sources/
     cebpub.py        中国招标投标公共服务平台
     ggzy.py          全国公共资源交易平台
     ccgp.py          中国政府采购网
     ted.py           EU TED
+    worldbank.py     世界银行全球公开采购（World Bank Procurement）
     sam.py           US SAM.gov
     searxng.py       SearXNG 全网发现（可选）
     yaml_site.py     YAML 驱动的省市级站点
@@ -422,5 +448,5 @@ sites/
 - [ ] 附件/招标文件下载与解析（PDF/Word）
 - [ ] 中标结果与供应商画像
 - [ ] 向量检索/语义匹配（"找和我业务最相关的标"）
-- [ ] Web UI（FastAPI + 简单看板）
+- [x] Web UI（FastAPI + 专业情报看板）
 - [ ] 代理池与分布式抓取（Scrapling/Crawlee）
