@@ -1143,3 +1143,13 @@ dialog::backdrop {
     flex: 1 1 auto;
   }
 }
+
+
+/* WCAG & Krug >= 36px touch targets */
+.title-btn,
+.tender-title-btn,
+.link-btn {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+}

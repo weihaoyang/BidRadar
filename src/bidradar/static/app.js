@@ -952,8 +952,7 @@
     renderWatches();
     renderSavedTable();
 
-    // Instant zero-blank-load hydration: localStorage cache -> fast fallback -> live multi-source
-    let hydratedInstant = false;
+    // Instant hydration from real cached search only (never flash synthetic fallback rows)
     try {
       const cachedRaw = localStorage.getItem(LAST_SEARCH_KEY);
       if (cachedRaw) {
@@ -961,33 +960,17 @@
         if (cachedData && Array.isArray(cachedData.tenders) && cachedData.tenders.length) {
           state.tenders = cachedData.tenders;
           renderSearchResult(cachedData);
-          hydratedInstant = true;
         }
       }
     } catch {
       // ignore malformed cache
     }
 
-    const sourcesPromise = loadSources().catch(() => {
+    try {
+      await loadSources();
+    } catch {
       showToast("公开信源列表加载缓慢，正在尝试直接拉取标讯");
-    });
-
-    if (!hydratedInstant) {
-      try {
-        const fastRes = await fetch("/api/search?mode=fallback&days=30");
-        if (fastRes.ok) {
-          const fastData = await fastRes.json();
-          if (Array.isArray(fastData.tenders) && fastData.tenders.length && !state.tenders.length) {
-            state.tenders = fastData.tenders;
-            renderSearchResult(fastData);
-          }
-        }
-      } catch {
-        // continue to live search
-      }
     }
-
-    await sourcesPromise;
     await runSearch();
   }
 
