@@ -807,7 +807,7 @@
 
     const attWrap = document.getElementById("detail-attachments-wrap");
     const attList = document.getElementById("detail-attachments");
-    const atts = item.attachments || [];
+    const atts = Array.isArray(item.attachments) ? item.attachments : [];
     attList.innerHTML = "";
     if (atts.length) {
       attWrap.hidden = false;
@@ -1226,7 +1226,11 @@
           for (const s of parsed.saved) {
             if (!s || !s.id || !s.title) continue;
             if (!state.saved.some((x) => x.id === s.id)) {
-              const sanitized = { ...s, url: safeHttpUrl(s.url) || "" };
+              const sanitized = {
+                ...s,
+                url: safeHttpUrl(s.url) || "",
+                attachments: Array.isArray(s.attachments) ? s.attachments : [],
+              };
               state.saved.push(sanitized);
               addedSaved += 1;
             }

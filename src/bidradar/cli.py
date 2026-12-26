@@ -771,7 +771,11 @@ def logout() -> None:
                     token=token_to_revoke,
                     token_type_hint=hint,
                 )
-            except (PlatformContractError, PlatformAPIError) as exc:
+            except PlatformContractError as exc:
+                console.print(
+                    f"[yellow]警告：因本地凭据中的平台地址无效或已弃用，已跳过远程令牌撤销[/yellow]: {exc}"
+                )
+            except PlatformAPIError as exc:
                 console.print(f"[red]撤销统一账号令牌失败[/red]: {exc}")
                 raise typer.Exit(1)
     removed = _clear_cli_auth()

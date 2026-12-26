@@ -877,16 +877,32 @@ tbody tr:hover {
   }
 
   tbody tr {
+    display: flex;
+    flex-direction: column;
     margin: 0.65rem;
     border: 1px solid var(--border);
     border-radius: 10px;
     padding: 0.45rem;
     background: var(--surface);
+    min-width: 0;
   }
 
   td {
     border-block-end: 1px dashed #e2e8f0;
     padding: 0.45rem 0.5rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  td:nth-child(3) {
+    order: -1;
+    padding-top: 0.25rem;
+    padding-bottom: 0.5rem;
+  }
+
+  td:nth-child(3)::before {
+    content: none;
+    display: none;
   }
 
   td:last-child {
@@ -1565,9 +1581,33 @@ dialog::backdrop {
     justify-content: center;
   }
 
+  tbody tr {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  tbody tr td {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  tbody tr td:nth-child(3) {
+    order: -1;
+    padding-top: 0.25rem;
+    padding-bottom: 0.5rem;
+  }
+
+  tbody tr td:nth-child(3)::before {
+    content: none;
+    display: none;
+  }
+
   .title-btn,
   .tender-title-btn {
     min-height: 44px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     display: inline-flex;
     align-items: center;
   }

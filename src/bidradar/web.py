@@ -19,7 +19,13 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
 from .config import db_path, is_serverless, load_config
-from .detail import URLValidationError, enrich_tender, tender_from_row, validate_detail_url
+from .detail import (
+    Crawl4AIClient,
+    URLValidationError,
+    enrich_tender,
+    tender_from_row,
+    validate_detail_url,
+)
 from .engine import SOURCE_LABELS, Engine
 from .exporters import export_bytes
 from .fallback import get_curated_by_id, search_curated
@@ -1033,6 +1039,26 @@ def create_app() -> FastAPI:
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    @app.exception_handler(PlatformContractError)
+    def handle_platform_contract_error(
+        request: Request, exc: PlatformContractError
+    ) -> JSONResponse:
+        response = JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "detail": str(exc),
+                "reason_code": exc.code,
+            },
+            headers={
+                "Cache-Control": "no-store, max-age=0",
+                "Pragma": "no-cache",
+            },
+        )
+        if request.url.path == "/auth/callback":
+            _clear_oauth_cookies(response, secure=_is_secure_cookie(request))
+        return response
+
     @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     def index() -> FileResponse:
         index_file = STATIC_DIR / "index.html"
@@ -1521,6 +1547,9 @@ def create_app() -> FastAPI:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
             if payload.enrich and not tender_data.get("content") and raw_url:
                 try:
+                    validate_detail_url(raw_url, resolve_dns=False)
+                    if "#" in raw_url and not Crawl4AIClient().configured:
+                        return {"tender": tender_data}
                     validate_detail_url(raw_url, resolve_dns=True)
                     t = tender_from_row(
                         {

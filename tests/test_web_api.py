@@ -2129,10 +2129,11 @@ def test_round9_hygiene_mcp_cli_cloud_sync_a11y_and_mobile_fold(client, tmp_path
     assert parsed_whoami["reason_code"] == "forbidden_direct_idp_base_url"
 
     res_logout = runner.invoke(cli_mod.app, ["logout"])
-    assert res_logout.exit_code == 1
-    assert res_logout.exception is None or isinstance(res_logout.exception, SystemExit)
+    assert res_logout.exit_code == 0
+    assert res_logout.exception is None
     assert "Traceback" not in res_logout.output
-    assert "撤销统一账号令牌失败" in res_logout.output
+    assert "已跳过远程令牌撤销" in res_logout.output
+    assert not auth_file.exists()
 
     # Invalid env config in resolve_platform_config() is also caught cleanly in whoami & logout
     monkeypatch.setenv("SINGSEQ_PLATFORM_BASE_URL", "https://id.singseq.com")
@@ -2174,3 +2175,176 @@ def test_round9_hygiene_mcp_cli_cloud_sync_a11y_and_mobile_fold(client, tmp_path
     assert ".source-health-list {" in mobile_css
     assert ".toolbar-actions {" in mobile_css
     assert "min-height: 36px" not in mobile_css
+
+
+def test_round10_final_polish_regressions(client, tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    import yaml
+    from typer.testing import CliRunner
+
+    from bidradar import cli as cli_mod
+    from bidradar import config as config_mod
+    from bidradar import singseq_platform as sp
+    from bidradar import web as web_mod
+
+    # 1. Global PlatformContractError handler returns JSON 503 with Cache-Control: no-store & reason_code
+    #    across /api/auth/session (GET/POST/DELETE), /api/auth/device, and /auth/callback (clearing OAuth cookies)
+    monkeypatch.setenv("SINGSEQ_PLATFORM_BASE_URL", "https://id.singseq.com")
+
+    for method, path in (
+        ("GET", "/api/auth/session"),
+        ("POST", "/api/auth/session"),
+        ("DELETE", "/api/auth/session"),
+        ("POST", "/api/auth/device"),
+    ):
+        res = client.request(method, path)
+        assert res.status_code == 503, f"{method} {path} returned {res.status_code}: {res.text}"
+        assert "no-store" in (res.headers.get("cache-control") or "")
+        assert res.headers.get("pragma") == "no-cache"
+        body = res.json()
+        assert body["ok"] is False
+        assert body["reason_code"] == "forbidden_direct_idp_base_url"
+        assert body["detail"]
+
+    # /auth/callback clears OAuth cookies when PlatformContractError is raised
+    client.cookies.clear()
+    client.cookies.set(web_mod.OAUTH_STATE_COOKIE, "state_r10")
+    client.cookies.set(web_mod.OAUTH_VERIFIER_COOKIE, "verifier_r10")
+    client.cookies.set(web_mod.OAUTH_RETURN_COOKIE, "/")
+    cb_res = client.get("/auth/callback?code=abc123&state=state_r10", follow_redirects=False)
+    assert cb_res.status_code == 503
+    assert "no-store" in (cb_res.headers.get("cache-control") or "")
+    assert cb_res.headers.get("pragma") == "no-cache"
+    cb_body = cb_res.json()
+    assert cb_body["ok"] is False
+    assert cb_body["reason_code"] == "forbidden_direct_idp_base_url"
+    cb_cookies = cb_res.headers.get_list("set-cookie")
+    for cookie_name in (
+        web_mod.OAUTH_STATE_COOKIE,
+        web_mod.OAUTH_VERIFIER_COOKIE,
+        web_mod.OAUTH_RETURN_COOKIE,
+    ):
+        assert any(f"{cookie_name}=" in c and "Max-Age=0" in c for c in cb_cookies)
+
+    monkeypatch.delenv("SINGSEQ_PLATFORM_BASE_URL", raising=False)
+    client.cookies.clear()
+
+    # 2. POST /api/detail fast-paths allowlisted '#' SPA URLs (200) when Crawl4AI is unconfigured,
+    #    skipping DNS resolution and HTTP enrichment, while still rejecting non-allowlisted '#' URLs (400)
+    monkeypatch.delenv("CRAWL4AI_URL", raising=False)
+    monkeypatch.delenv("CRAWL4AI_API_TOKEN", raising=False)
+    dns_calls = []
+    orig_validate = web_mod.validate_detail_url
+
+    def spy_validate(url: str, *, resolve_dns: bool = True) -> str:
+        if resolve_dns:
+            dns_calls.append(url)
+        return orig_validate(url, resolve_dns=resolve_dns)
+
+    def fail_enrich(_tender):
+        raise AssertionError("enrich_tender should be skipped for '#' SPA URLs when Crawl4AI is unconfigured")
+
+    monkeypatch.setattr(web_mod, "validate_detail_url", spy_validate)
+    monkeypatch.setattr(web_mod, "enrich_tender", fail_enrich)
+
+    spa_tender = {
+        "id": "gd:r10-spa-1",
+        "source": "gd",
+        "external_id": "r10-spa-1",
+        "title": "广东省算力平台建设项目公开招标公告",
+        "url": "https://ygp.gdzwfw.gov.cn/#/44/new/announcement/detail?id=r10-spa-1",
+        "summary": "广东省公共资源交易平台摘要",
+    }
+    spa_res = client.post("/api/detail", json={"tender": spa_tender, "enrich": True})
+    assert spa_res.status_code == 200
+    assert spa_res.json()["tender"]["id"] == "gd:r10-spa-1"
+    assert dns_calls == []
+
+    bad_spa_res = client.post(
+        "/api/detail",
+        json={
+            "tender": {
+                **spa_tender,
+                "url": "https://evil.example/#/not-allowlisted",
+            },
+            "enrich": True,
+        },
+    )
+    assert bad_spa_res.status_code == 400
+
+    # 3. cli.py:logout clears poisoned local auth.json on PlatformContractError (legacy/invalid base_url)
+    #    while still failing cleanly (exit 1) on transient PlatformAPIError
+    runner = CliRunner()
+    auth_file = tmp_path / "poisoned_auth.json"
+    monkeypatch.setenv("BIDRADAR_AUTH_FILE", str(auth_file))
+    for legacy_url in ("https://app.singseq.com", "https://id.singseq.com"):
+        auth_file.write_text(
+            json.dumps(
+                {
+                    "access_token": "tok_poisoned",
+                    "refresh_token": "ref_poisoned",
+                    "base_url": legacy_url,
+                    "client_id": sp.DEFAULT_CLIENT_ID,
+                    "product_code": "bidradar",
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_res = runner.invoke(cli_mod.app, ["logout"])
+        assert out_res.exit_code == 0, out_res.output
+        assert "已跳过远程令牌撤销" in out_res.output
+        assert not auth_file.exists()
+
+    auth_file.write_text(
+        json.dumps(
+            {
+                "access_token": "tok_api_err",
+                "refresh_token": "ref_api_err",
+                "base_url": sp.PLATFORM_CANONICAL_BASE_URL,
+                "client_id": sp.DEFAULT_CLIENT_ID,
+                "product_code": "bidradar",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "revoke_oauth_token",
+        lambda **kwargs: (_ for _ in ()).throw(sp.PlatformAPIError(502, "upstream unavailable")),
+    )
+    api_err_res = runner.invoke(cli_mod.app, ["logout"])
+    assert api_err_res.exit_code == 1
+    assert "撤销统一账号令牌失败" in api_err_res.output
+    assert auth_file.exists()
+
+    # 4. config.example.yaml sources match DEFAULT_CONFIG["sources"] including worldbank: true
+    repo_root = Path(__file__).resolve().parent.parent
+    example_cfg = yaml.safe_load((repo_root / "config.example.yaml").read_text(encoding="utf-8"))
+    assert example_cfg["sources"]["worldbank"] is True
+    assert example_cfg["sources"] == config_mod.DEFAULT_CONFIG["sources"]
+
+    # 5. app.js guards Array.isArray(attachments) in renderDetailDrawer & workspace restore,
+    #    and styles.css uses headline-first flex column mobile tender cards
+    js = client.get("/static/app.js").text
+    assert "const atts = Array.isArray(item.attachments) ? item.attachments : [];" in js
+    assert "attachments: Array.isArray(s.attachments) ? s.attachments : []" in js
+
+    css = client.get("/static/styles.css").text
+    container_start = css.index("@container (width < 680px)")
+    container_end = css.index("/* Watch Rules */", container_start)
+    container_css = css[container_start:container_end]
+    assert "display: flex;" in container_css
+    assert "flex-direction: column;" in container_css
+    assert "td:nth-child(3)" in container_css
+    assert "order: -1;" in container_css
+    assert "td:nth-child(3)::before" in container_css
+
+    mobile_css = css[css.index("@media (max-width: 640px)") :]
+    assert "tbody tr {" in mobile_css
+    assert "display: flex;" in mobile_css
+    assert "flex-direction: column;" in mobile_css
+    assert "tbody tr td:nth-child(3)" in mobile_css
+    assert "order: -1;" in mobile_css
+    assert "tbody tr td:nth-child(3)::before" in mobile_css
