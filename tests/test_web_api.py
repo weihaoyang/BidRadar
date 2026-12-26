@@ -1402,3 +1402,264 @@ def test_round4_version_alignment_a11y_tabs_focus_and_dialog_footer(client):
     assert 'type="submit" form="watch-form"' in dialog_section
     assert "if (!rule.name || rule.name.includes(\"/\"))" in js
     assert "if (!rule.keywords.length)" in js
+
+
+def test_round5_sanitize_return_to_dot_segments_and_c1_controls(client, monkeypatch):
+    from urllib.parse import quote
+
+    from bidradar import singseq_platform as sp
+
+    for bad in (
+        "/.//evil.example",
+        "/..//evil.example",
+        "/a/..//evil.example",
+        "/%2e%2e//evil.example",
+        "/%2E//evil.example",
+        "/a/b/../..//evil.example",
+        "/.//",
+        "/\x85/evil.example",
+        "/\x80/evil.example",
+        "/\x9f/evil.example",
+        "/%C2%85/evil.example",
+        "/%c2%80/evil.example",
+        "/%C2%9F/evil.example",
+        "/%09/evil.example",
+        "/%7f/evil.example",
+        "/%5cevil.example",
+    ):
+        assert sp.sanitize_return_to(bad) == "/", f"failed to reject {bad!r}"
+
+    for good in (
+        "/",
+        "/?tab=watches",
+        "/?q=%E7%AE%97%E5%8A%9B",
+        "/v1.0/status?ok=1",
+    ):
+        assert sp.sanitize_return_to(good) == good, f"wrongly rejected {good!r}"
+
+    monkeypatch.setenv("VERCEL", "1")
+    for raw_target in ("/.//evil.example", "/a/..//evil.example", "/%C2%85/evil.example"):
+        encoded = quote(raw_target, safe="")
+        res = client.get(f"/api/auth/login?return_to={encoded}", follow_redirects=False)
+        assert res.status_code == 302
+        return_cookies = [
+            c for c in res.headers.get_list("set-cookie") if "bidradar_platform_oauth_return=" in c
+        ]
+        assert return_cookies
+        assert return_cookies[0].startswith(
+            ("bidradar_platform_oauth_return=/", 'bidradar_platform_oauth_return="/"')
+        )
+        assert "evil.example" not in return_cookies[0]
+
+
+def test_round5_csrf_same_origin_guard_on_auth_and_watches(client, monkeypatch):
+    from bidradar import web as web_mod
+
+    monkeypatch.setattr(
+        web_mod,
+        "refresh_oauth_token",
+        lambda **kwargs: {
+            "access_token": "tok_acc_csrf",
+            "refresh_token": "tok_ref_csrf",
+            "expires_in": 3600,
+        },
+    )
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_account_me",
+        lambda **kwargs: {
+            "id": "u_csrf_1",
+            "name": "CSRF用户",
+            "email": "csrf@singseq.com",
+            "subject_id": "sub_csrf",
+        },
+    )
+    monkeypatch.setattr(web_mod, "fetch_usage_balance", lambda **kwargs: [])
+    monkeypatch.setattr(web_mod, "revoke_oauth_token", lambda **kwargs: True)
+
+    client.cookies.clear()
+    client.cookies.set(web_mod.ACCESS_COOKIE, "tok_acc_csrf")
+    client.cookies.set(web_mod.REFRESH_COOKIE, "tok_ref_csrf")
+
+    # Cross-site headers -> 403 on POST/DELETE /api/auth/session and POST/PATCH/DELETE /api/watches
+    bad_headers_list = [
+        {"Origin": "https://evil.example"},
+        {"Origin": "null"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Referer": "https://evil.example/attack.html"},
+    ]
+    for bad_hdr in bad_headers_list:
+        r_post_auth = client.post("/api/auth/session", headers=bad_hdr)
+        assert r_post_auth.status_code == 403, bad_hdr
+        assert "no-store" in (r_post_auth.headers.get("cache-control") or "")
+
+        r_del_auth = client.delete("/api/auth/session", headers=bad_hdr)
+        assert r_del_auth.status_code == 403, bad_hdr
+
+        r_post_w = client.post(
+            "/api/watches",
+            json={"name": "csrf-rule", "keywords": ["AI"]},
+            headers=bad_hdr,
+        )
+        assert r_post_w.status_code == 403, bad_hdr
+
+        r_patch_w = client.patch(
+            "/api/watches/csrf-rule",
+            json={"enabled": False},
+            headers=bad_hdr,
+        )
+        assert r_patch_w.status_code == 403, bad_hdr
+
+        r_del_w = client.delete("/api/watches/csrf-rule", headers=bad_hdr)
+        assert r_del_w.status_code == 403, bad_hdr
+
+    # Same-origin browser requests succeed
+    same_origin = {"Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"}
+    assert client.post("/api/auth/session", headers=same_origin).status_code == 200
+    assert (
+        client.post(
+            "/api/watches",
+            json={"name": "same-origin-rule", "keywords": ["算力"]},
+            headers=same_origin,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.patch(
+            "/api/watches/same-origin-rule",
+            json={"enabled": False},
+            headers=same_origin,
+        ).status_code
+        == 200
+    )
+    assert client.delete("/api/watches/same-origin-rule", headers=same_origin).status_code == 200
+    assert client.delete("/api/auth/session", headers=same_origin).status_code == 200
+
+    # Non-browser client without Origin/Sec-Fetch-Site/Referer still allowed
+    client.cookies.set(web_mod.REFRESH_COOKIE, "tok_ref_csrf")
+    assert client.post("/api/auth/session").status_code == 200
+
+
+def test_round5_auth_session_empty_access_token_502_and_rotated_refresh_preserved(client, monkeypatch):
+    from bidradar import singseq_platform as sp
+    from bidradar import web as web_mod
+
+    monkeypatch.setenv("VERCEL", "1")
+    me_calls: list[str] = []
+
+    # 1. Empty access_token from refresh_oauth_token -> 502 without calling fetch_account_me
+    monkeypatch.setattr(
+        web_mod,
+        "refresh_oauth_token",
+        lambda **kwargs: {"access_token": "", "refresh_token": "rot_ref_only", "expires_in": 3600},
+    )
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_account_me",
+        lambda **kwargs: me_calls.append(kwargs["access_token"]) or {"id": "u1"},
+    )
+    client.cookies.clear()
+    client.cookies.set(web_mod.REFRESH_COOKIE, "old_ref_0")
+    res_empty = client.post("/api/auth/session")
+    assert res_empty.status_code == 502
+    assert "no-store" in (res_empty.headers.get("cache-control") or "")
+    assert "访问令牌" in res_empty.json()["detail"]
+    assert me_calls == []
+    assert any(f"{web_mod.REFRESH_COOKIE}=rot_ref_only" in c for c in res_empty.headers.get_list("set-cookie"))
+
+    # 2. POST /api/auth/session: rotated tokens + transient 503 from fetch_account_me -> 503 AND rotated cookies persisted
+    monkeypatch.setattr(
+        web_mod,
+        "refresh_oauth_token",
+        lambda **kwargs: {
+            "access_token": "rot_acc_503",
+            "refresh_token": "rot_ref_503",
+            "expires_in": 3600,
+        },
+    )
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_account_me",
+        lambda **kwargs: (_ for _ in ()).throw(sp.PlatformAPIError(503, "upstream down")),
+    )
+    client.cookies.clear()
+    client.cookies.set(web_mod.REFRESH_COOKIE, "old_ref_1")
+    res_post_503 = client.post("/api/auth/session")
+    assert res_post_503.status_code == 503
+    assert "no-store" in (res_post_503.headers.get("cache-control") or "")
+    post_cookies = res_post_503.headers.get_list("set-cookie")
+    assert any(f"{web_mod.ACCESS_COOKIE}=rot_acc_503" in c for c in post_cookies)
+    assert any(f"{web_mod.REFRESH_COOKIE}=rot_ref_503" in c for c in post_cookies)
+
+    # 3. GET /api/auth/session silent refresh: rotated tokens + transient 503 -> 503 AND rotated cookies persisted
+    client.cookies.clear()
+    client.cookies.set(web_mod.REFRESH_COOKIE, "old_ref_2")
+    res_get_503 = client.get("/api/auth/session")
+    assert res_get_503.status_code == 503
+    get_cookies = res_get_503.headers.get_list("set-cookie")
+    assert any(f"{web_mod.ACCESS_COOKIE}=rot_acc_503" in c for c in get_cookies)
+    assert any(f"{web_mod.REFRESH_COOKIE}=rot_ref_503" in c for c in get_cookies)
+
+    # 4. _resolve_authenticated_user on POST /api/watches: rotated tokens + transient 503 -> rotated cookies preserved on 401 fallback
+    client.cookies.clear()
+    client.cookies.set(web_mod.REFRESH_COOKIE, "old_ref_3")
+    res_watch_503 = client.post("/api/watches", json={"name": "transient-rule", "keywords": ["AI"]})
+    assert res_watch_503.status_code == 401
+    watch_cookies = res_watch_503.headers.get_list("set-cookie")
+    assert any(f"{web_mod.ACCESS_COOKIE}=rot_acc_503" in c for c in watch_cookies)
+    assert any(f"{web_mod.REFRESH_COOKIE}=rot_ref_503" in c for c in watch_cookies)
+
+    # 5. Auth error (401) from fetch_account_me still clears session cookies
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_account_me",
+        lambda **kwargs: (_ for _ in ()).throw(sp.PlatformAPIError(401, "invalid_token")),
+    )
+    client.cookies.clear()
+    client.cookies.set(web_mod.REFRESH_COOKIE, "old_ref_4")
+    res_401 = client.post("/api/auth/session")
+    assert res_401.status_code == 401
+    cleared = [c for c in res_401.headers.get_list("set-cookie") if "Max-Age=0" in c]
+    assert len(cleared) >= 2
+
+
+def test_round5_watches_run_no_store_and_frontend_restore_and_dialog_polish(client, monkeypatch):
+    # 1. POST /api/watches/run unconditionally carries Cache-Control: no-store
+    r_inline = client.post(
+        "/api/watches/run",
+        json={
+            "mode": "fallback",
+            "days": 14,
+            "watches": [{"name": "缓存测试", "keywords": ["算力"], "enabled": True}],
+        },
+    )
+    assert r_inline.status_code == 200
+    assert "no-store" in (r_inline.headers.get("cache-control") or "")
+
+    monkeypatch.setenv("VERCEL", "1")
+    client.cookies.clear()
+    r_anon = client.post("/api/watches/run", json={"mode": "fallback", "days": 14})
+    assert r_anon.status_code == 200
+    assert r_anon.json() == {"runs": []}
+    assert "no-store" in (r_anon.headers.get("cache-control") or "")
+    monkeypatch.delenv("VERCEL", raising=False)
+
+    # 2. #w-name maxlength="120" and no duplicate showToast(msg) inside #watch-form inline validation
+    html = client.get("/").text
+    js = client.get("/static/app.js").text
+    assert 'id="w-name" name="name" required maxlength="120"' in html
+    watch_form_start = js.index('document.getElementById("watch-form").addEventListener("submit"')
+    watch_form_validation = js[watch_form_start : js.index('setWatchFormError("");', watch_form_start)]
+    assert "setWatchFormError(msg)" in watch_form_validation
+    assert "showToast(msg)" not in watch_form_validation
+
+    # 3. Workspace JSON restore validation & 20-rule cap
+    restore_start = js.index('restoreInput?.addEventListener("change"')
+    restore_end = js.index('window.addEventListener("keydown"', restore_start)
+    restore_block = js[restore_start:restore_end]
+    assert "MAX_WATCHES = 20" in restore_block
+    assert "trimmedName.length > 120 || trimmedName.includes(\"/\")" in restore_block
+    assert "if (!keywords.length)" in restore_block
+    assert "existingNames.has(trimmedName)" in restore_block
+    assert "skippedInvalidWatches" in restore_block
+    assert "skippedCappedWatches" in restore_block

@@ -1127,23 +1127,61 @@
       try {
         const parsed = JSON.parse(await file.text());
         if (!parsed || typeof parsed !== "object") throw new Error("无效 JSON 对象");
+        const MAX_WATCHES = 20;
+        const cleanList = (arr) => {
+          if (!Array.isArray(arr)) return [];
+          const seen = new Set();
+          const out = [];
+          for (const item of arr) {
+            const cleaned = String(item ?? "").trim();
+            if (cleaned && !seen.has(cleaned)) {
+              seen.add(cleaned);
+              out.push(cleaned);
+            }
+          }
+          return out;
+        };
         let addedWatches = 0;
+        let skippedInvalidWatches = 0;
+        let skippedCappedWatches = 0;
         let addedSaved = 0;
         if (Array.isArray(parsed.watches)) {
+          const existingNames = new Set(
+            state.watches.map((x) => String(x?.name || "").trim()).filter(Boolean)
+          );
           for (const w of parsed.watches) {
-            if (!w || typeof w.name !== "string" || !w.name.trim()) continue;
-            if (!state.watches.some((x) => x.name === w.name)) {
-              state.watches.push({
-                name: w.name.trim(),
-                keywords: Array.isArray(w.keywords) ? w.keywords.map(String) : [],
-                regions: Array.isArray(w.regions) ? w.regions.map(String) : [],
-                sources: Array.isArray(w.sources) ? w.sources.map(String) : [],
-                exclude: Array.isArray(w.exclude) ? w.exclude.map(String) : [],
-                min_amount: Math.max(0, Number(w.min_amount) || 0),
-                enabled: w.enabled !== false,
-              });
-              addedWatches += 1;
+            if (!w || typeof w !== "object") {
+              skippedInvalidWatches += 1;
+              continue;
             }
+            const trimmedName = typeof w.name === "string" ? String(w.name || "").trim() : "";
+            if (!trimmedName || trimmedName.length > 120 || trimmedName.includes("/")) {
+              skippedInvalidWatches += 1;
+              continue;
+            }
+            const keywords = cleanList(w.keywords);
+            if (!keywords.length) {
+              skippedInvalidWatches += 1;
+              continue;
+            }
+            if (existingNames.has(trimmedName)) {
+              continue;
+            }
+            if (state.watches.length >= MAX_WATCHES) {
+              skippedCappedWatches += 1;
+              continue;
+            }
+            existingNames.add(trimmedName);
+            state.watches.push({
+              name: trimmedName,
+              keywords,
+              regions: cleanList(w.regions),
+              sources: cleanList(w.sources),
+              exclude: cleanList(w.exclude),
+              min_amount: Math.max(0, Number(w.min_amount) || 0),
+              enabled: w.enabled !== false,
+            });
+            addedWatches += 1;
           }
           saveStorage(WATCHES_KEY, state.watches);
         }
@@ -1162,7 +1200,11 @@
         renderWatches();
         renderSavedTable();
         renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
-        showToast(`备份导入完成：新增 ${addedWatches} 条规则、${addedSaved} 条收藏`);
+        const skipNotes = [];
+        if (skippedInvalidWatches > 0) skipNotes.push(`跳过 ${skippedInvalidWatches} 条无效规则`);
+        if (skippedCappedWatches > 0) skipNotes.push(`超出 ${MAX_WATCHES} 条上限跳过 ${skippedCappedWatches} 条规则`);
+        const skipSuffix = skipNotes.length ? `（${skipNotes.join("，")}）` : "";
+        showToast(`备份导入完成：新增 ${addedWatches} 条规则、${addedSaved} 条收藏${skipSuffix}`);
       } catch (err) {
         showToast(`备份导入失败：${err.message || "格式不正确"}`);
       }
@@ -1229,14 +1271,17 @@
       if (!rule.name || rule.name.includes("/")) {
         const msg = rule.name ? "规则名称不能包含斜杠（/）" : "请填写有效的监控规则名称（不能仅为空白）";
         setWatchFormError(msg);
-        showToast(msg);
+        nameInput.focus();
+        return;
+      }
+      if (rule.name.length > 120) {
+        setWatchFormError("规则名称长度不能超过 120 个字符");
         nameInput.focus();
         return;
       }
       if (!rule.keywords.length) {
         const msg = "请至少填写一个有效关键词（不能仅为空白或分隔符）";
         setWatchFormError(msg);
-        showToast(msg);
         keywordsInput.focus();
         return;
       }

@@ -3,10 +3,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import posixpath
 import secrets
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Sequence
-from urllib.parse import urlencode, urlparse, urlsplit
+from urllib.parse import unquote, urlencode, urlparse, urlsplit
 
 import httpx
 
@@ -166,17 +168,51 @@ def create_pkce_pair() -> PkcePair:
     return PkcePair(verifier=verifier, challenge=_b64url(digest))
 
 
+def _resolve_whatwg_path(path: str) -> str:
+    """Resolve dot segments (including percent-encoded %2e) per WHATWG URL rules."""
+    if not path.startswith("/"):
+        return path
+    out: list[str] = []
+    for raw_seg in path.split("/")[1:]:
+        decoded_seg = unquote(raw_seg)
+        if decoded_seg == ".":
+            continue
+        if decoded_seg == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(raw_seg)
+    return "/" + "/".join(out)
+
+
 def sanitize_return_to(value: str | None, fallback: str = "/") -> str:
     """Allow only same-origin relative paths as post-login redirect targets."""
     if not value or not isinstance(value, str):
         return fallback
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+    if any(unicodedata.category(ch) == "Cc" for ch in value):
         return fallback
     candidate = value.strip()
     if not candidate.startswith("/") or candidate.startswith("//") or "\\" in candidate:
         return fallback
+    decoded = unquote(candidate)
+    if any(unicodedata.category(ch) == "Cc" for ch in decoded) or "\\" in decoded:
+        return fallback
     parsed = urlsplit(candidate)
     if parsed.scheme or parsed.netloc:
+        return fallback
+    if not parsed.path.startswith("/") or parsed.path.startswith("//"):
+        return fallback
+    whatwg_path = _resolve_whatwg_path(parsed.path)
+    norm_path = posixpath.normpath(whatwg_path)
+    if (
+        not whatwg_path.startswith("/")
+        or whatwg_path.startswith("//")
+        or not norm_path.startswith("/")
+        or norm_path.startswith("//")
+    ):
+        return fallback
+    reparsed = urlsplit(whatwg_path)
+    if reparsed.scheme or reparsed.netloc:
         return fallback
     return candidate
 

@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -205,6 +205,73 @@ def _request_origin(request: Request) -> str:
     return f"{request.url.scheme}://{request.url.netloc}"
 
 
+def _normalize_origin(raw: str) -> str | None:
+    text = raw.strip()
+    if not text:
+        return None
+    parsed = urlsplit(text)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _is_cookie_or_browser_auth(request: Request) -> bool:
+    auth_header = (request.headers.get("authorization") or "").strip()
+    parts = auth_header.split(None, 1)
+    has_bearer = len(parts) == 2 and parts[0].lower() == "bearer" and bool(parts[1].strip())
+    has_session_cookies = bool(
+        (request.cookies.get(ACCESS_COOKIE) or "").strip()
+        or (request.cookies.get(REFRESH_COOKIE) or "").strip()
+    )
+    return has_session_cookies or not has_bearer
+
+
+def _assert_same_origin(request: Request) -> None:
+    """Reject cross-site browser mutations via Sec-Fetch-Site / Origin / Referer.
+
+    Non-browser API and test clients that send none of these headers are allowed.
+    """
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    origin = (request.headers.get("origin") or "").strip()
+    referer = (request.headers.get("referer") or "").strip()
+    if not sec_fetch_site and not origin and not referer:
+        return
+    no_store_headers = {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"}
+    if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+        raise HTTPException(
+            status_code=403,
+            detail="拒绝跨站请求（CSRF 校验未通过）。",
+            headers=no_store_headers,
+        )
+    expected = _normalize_origin(_request_origin(request))
+    if origin:
+        norm_origin = _normalize_origin(origin)
+        if not expected or not norm_origin or norm_origin != expected:
+            raise HTTPException(
+                status_code=403,
+                detail="拒绝跨站请求（Origin 不匹配）。",
+                headers=no_store_headers,
+            )
+    elif referer:
+        norm_referer = _normalize_origin(referer)
+        if not expected or not norm_referer or norm_referer != expected:
+            raise HTTPException(
+                status_code=403,
+                detail="拒绝跨站请求（Referer 不匹配）。",
+                headers=no_store_headers,
+            )
+
+
 def _is_secure_cookie(request: Request) -> bool:
     if is_serverless():
         return True
@@ -373,6 +440,7 @@ def _resolve_authenticated_user(
         return None
 
     secure = _is_secure_cookie(request)
+    rotated_tokens: dict[str, Any] | None = None
     try:
         tokens = refresh_oauth_token(
             base_url=cfg.base_url,
@@ -382,8 +450,12 @@ def _resolve_authenticated_user(
         )
         if not tokens.get("refresh_token"):
             tokens = {**tokens, "refresh_token": refresh_token}
+        rotated_tokens = tokens
         new_access = str(tokens.get("access_token") or "")
         if not new_access:
+            if response is not None and tokens.get("refresh_token") != refresh_token:
+                _set_session_cookies(response, tokens, secure=secure)
+                _apply_no_store(response)
             return None
         account = fetch_account_me(base_url=cfg.base_url, access_token=new_access, timeout=6.0)
         user = _format_user(account)
@@ -392,9 +464,13 @@ def _resolve_authenticated_user(
             _apply_no_store(response)
         return user
     except PlatformAPIError as exc:
-        if exc.status in (400, 401) and response is not None:
-            _clear_session_cookies(response, secure=secure)
-            _apply_no_store(response)
+        if response is not None:
+            if exc.status in (400, 401):
+                _clear_session_cookies(response, secure=secure)
+                _apply_no_store(response)
+            elif rotated_tokens and exc.status >= 500:
+                _set_session_cookies(response, rotated_tokens, secure=secure)
+                _apply_no_store(response)
         return None
     except PlatformContractError:
         return None
@@ -1071,6 +1147,7 @@ def create_app() -> FastAPI:
         def _try_silent_refresh() -> Response:
             if not refresh_token:
                 return _apply_no_store(JSONResponse(content=_session_response_payload(cfg, None)))
+            rotated_tokens: dict[str, Any] | None = None
             try:
                 tokens = refresh_oauth_token(
                     base_url=cfg.base_url,
@@ -1079,6 +1156,7 @@ def create_app() -> FastAPI:
                 )
                 if not tokens.get("refresh_token"):
                     tokens = {**tokens, "refresh_token": refresh_token}
+                rotated_tokens = tokens
                 new_access = str(tokens.get("access_token") or "")
                 if not new_access:
                     raise PlatformAPIError(502, "统一平台未返回有效的访问令牌。")
@@ -1103,16 +1181,18 @@ def create_app() -> FastAPI:
                     _apply_no_store(response)
                     _clear_session_cookies(response, secure=secure)
                     return response
-                status_code = 503 if exc.status >= 500 else exc.status
-                return _apply_no_store(
-                    JSONResponse(
-                        status_code=status_code,
-                        content={
-                            "detail": "统一账户服务暂时不可用。",
-                            "reason_code": "platform_account_unavailable",
-                        },
-                    )
+                status_code = 502 if exc.status == 502 else (503 if exc.status >= 500 else exc.status)
+                response = JSONResponse(
+                    status_code=status_code,
+                    content={
+                        "detail": str(exc) if exc.status == 502 else "统一账户服务暂时不可用。",
+                        "reason_code": "platform_account_unavailable",
+                    },
                 )
+                _apply_no_store(response)
+                if rotated_tokens and exc.status >= 500:
+                    _set_session_cookies(response, rotated_tokens, secure=secure)
+                return response
 
         if not access_token:
             return _try_silent_refresh()
@@ -1146,6 +1226,7 @@ def create_app() -> FastAPI:
 
     @app.post("/api/auth/session")
     def api_auth_session_refresh(request: Request) -> Response:
+        _assert_same_origin(request)
         secure = _is_secure_cookie(request)
         cfg = resolve_platform_config(_request_origin(request))
         refresh_token = (request.cookies.get(REFRESH_COOKIE) or "").strip()
@@ -1159,6 +1240,7 @@ def create_app() -> FastAPI:
                     },
                 )
             )
+        rotated_tokens: dict[str, Any] | None = None
         try:
             tokens = refresh_oauth_token(
                 base_url=cfg.base_url,
@@ -1167,7 +1249,10 @@ def create_app() -> FastAPI:
             )
             if not tokens.get("refresh_token"):
                 tokens = {**tokens, "refresh_token": refresh_token}
+            rotated_tokens = tokens
             access_token = str(tokens.get("access_token") or "")
+            if not access_token:
+                raise PlatformAPIError(502, "统一平台未返回有效的访问令牌。")
             account = fetch_account_me(base_url=cfg.base_url, access_token=access_token)
             try:
                 balance = fetch_usage_balance(
@@ -1183,20 +1268,32 @@ def create_app() -> FastAPI:
             return response
         except PlatformAPIError as exc:
             is_auth_err = exc.status in (400, 401)
+            status_code = (
+                401
+                if is_auth_err
+                else (502 if exc.status == 502 else (503 if exc.status >= 500 else exc.status))
+            )
             response = JSONResponse(
-                status_code=401 if is_auth_err else (503 if exc.status >= 500 else exc.status),
+                status_code=status_code,
                 content={
-                    "detail": "登录已过期，请重新登录。" if is_auth_err else "统一账户会话暂时无法恢复。",
+                    "detail": (
+                        "登录已过期，请重新登录。"
+                        if is_auth_err
+                        else (str(exc) if exc.status == 502 else "统一账户会话暂时无法恢复。")
+                    ),
                     "reason_code": "identity_refresh_rejected" if is_auth_err else "platform_refresh_unavailable",
                 },
             )
             _apply_no_store(response)
             if is_auth_err:
                 _clear_session_cookies(response, secure=secure)
+            elif rotated_tokens and exc.status >= 500:
+                _set_session_cookies(response, rotated_tokens, secure=secure)
             return response
 
     @app.delete("/api/auth/session")
     def api_auth_session_logout(request: Request) -> Response:
+        _assert_same_origin(request)
         secure = _is_secure_cookie(request)
         cfg = resolve_platform_config(_request_origin(request))
         refresh_token = (request.cookies.get(REFRESH_COOKIE) or "").strip()
@@ -1487,6 +1584,8 @@ def create_app() -> FastAPI:
     @app.post("/api/watches")
     def api_add_watch(request: Request, response: Response, rule: WatchRuleIn) -> Any:
         _apply_no_store(response)
+        if _is_cookie_or_browser_auth(request):
+            _assert_same_origin(request)
         owner_id: str | None = None
         if is_serverless():
             user = _resolve_authenticated_user(request, response=response)
@@ -1512,6 +1611,8 @@ def create_app() -> FastAPI:
     @app.patch("/api/watches/{name}")
     def api_patch_watch(request: Request, response: Response, name: str, patch: WatchPatchIn) -> Any:
         _apply_no_store(response)
+        if _is_cookie_or_browser_auth(request):
+            _assert_same_origin(request)
         owner_id: str | None = None
         if is_serverless():
             user = _resolve_authenticated_user(request, response=response)
@@ -1539,6 +1640,8 @@ def create_app() -> FastAPI:
     @app.delete("/api/watches/{name}")
     def api_delete_watch(request: Request, response: Response, name: str) -> Any:
         _apply_no_store(response)
+        if _is_cookie_or_browser_auth(request):
+            _assert_same_origin(request)
         owner_id: str | None = None
         if is_serverless():
             user = _resolve_authenticated_user(request, response=response)
@@ -1558,6 +1661,7 @@ def create_app() -> FastAPI:
         response: Response,
         req: WatchRunRequest | None = None,
     ) -> dict[str, Any]:
+        _apply_no_store(response)
         payload = req or WatchRunRequest()
         if payload.watches is not None:
             watches = [w.model_dump() for w in payload.watches if w.enabled]
