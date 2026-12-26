@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -71,6 +71,14 @@ OAUTH_CALLBACK_ERROR_ALLOWLIST: dict[str, str] = {
     "server_error": "server_error",
     "temporarily_unavailable": "temporarily_unavailable",
 }
+
+
+def _append_query_param(url_path: str, key: str, value: str) -> str:
+    """Append or update a query parameter before any #fragment."""
+    parts = urlsplit(url_path)
+    params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != key]
+    params.append((key, value))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
 
 
 def clear_search_cache() -> None:
@@ -1071,8 +1079,7 @@ def create_app() -> FastAPI:
             )
             return response
         except (PlatformContractError, Exception):
-            sep = "&" if "?" in safe_return else "?"
-            target = f"{safe_return}{sep}{urlencode({'auth_error': 'login_init_failed'})}"
+            target = _append_query_param(safe_return, "auth_error", "login_init_failed")
             response = RedirectResponse(url=target, status_code=302)
             _apply_no_store(response)
             return response
@@ -1120,8 +1127,7 @@ def create_app() -> FastAPI:
 
         if clean_error:
             safe_error = OAUTH_CALLBACK_ERROR_ALLOWLIST.get(clean_error, "oauth_error")
-            sep = "&" if "?" in return_to else "?"
-            target = f"{return_to}{sep}{urlencode({'auth_error': safe_error})}"
+            target = _append_query_param(return_to, "auth_error", safe_error)
             response = RedirectResponse(url=target, status_code=302)
             _apply_no_store(response)
             _clear_oauth_cookies(response, secure=secure)

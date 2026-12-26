@@ -8,7 +8,7 @@ import secrets
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Sequence
-from urllib.parse import unquote, urlencode, urlparse, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 import httpx
 
@@ -185,17 +185,24 @@ def _resolve_whatwg_path(path: str) -> str:
     return "/" + "/".join(out)
 
 
+_FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Zl", "Zp", "Cf"})
+# RFC 6265 cookie-octet safe ASCII subsets (excludes CTLs, whitespace, DQUOTE, comma, semicolon, backslash)
+_RETURN_TO_PATH_SAFE = "/:@!$&'()*+=%-._~"
+_RETURN_TO_QUERY_SAFE = "/?:@!$&'()*+=%-._~"
+_RETURN_TO_FRAGMENT_SAFE = "/?:@!$&'()*+=%-._~"
+
+
 def sanitize_return_to(value: str | None, fallback: str = "/") -> str:
-    """Allow only same-origin relative paths as post-login redirect targets."""
+    """Allow only same-origin relative paths as post-login redirect targets (RFC 6265 ASCII-safe)."""
     if not value or not isinstance(value, str):
         return fallback
-    if any(unicodedata.category(ch) == "Cc" for ch in value):
+    if any(unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES for ch in value):
         return fallback
     candidate = value.strip()
     if not candidate.startswith("/") or candidate.startswith("//") or "\\" in candidate:
         return fallback
     decoded = unquote(candidate)
-    if any(unicodedata.category(ch) == "Cc" for ch in decoded) or "\\" in decoded:
+    if any(unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES for ch in decoded) or "\\" in decoded:
         return fallback
     parsed = urlsplit(candidate)
     if parsed.scheme or parsed.netloc:
@@ -214,7 +221,13 @@ def sanitize_return_to(value: str | None, fallback: str = "/") -> str:
     reparsed = urlsplit(whatwg_path)
     if reparsed.scheme or reparsed.netloc:
         return fallback
-    return candidate
+    safe_path = quote(parsed.path, safe=_RETURN_TO_PATH_SAFE)
+    safe_query = quote(parsed.query, safe=_RETURN_TO_QUERY_SAFE)
+    safe_fragment = quote(parsed.fragment, safe=_RETURN_TO_FRAGMENT_SAFE)
+    encoded = urlunsplit(("", "", safe_path, safe_query, safe_fragment))
+    if not encoded.startswith("/") or encoded.startswith("//"):
+        return fallback
+    return encoded
 
 
 def build_authorize_url(

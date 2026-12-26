@@ -211,6 +211,7 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
+  min-width: 0;
   min-height: 36px;
   padding: 0.3rem 0.72rem;
   border-radius: 999px;
@@ -220,6 +221,12 @@ a {
   font-size: 0.8rem;
   font-weight: 600;
   max-width: 18ch;
+  overflow: hidden;
+}
+
+.auth-user-name {
+  display: block;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

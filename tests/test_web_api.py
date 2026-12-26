@@ -1886,3 +1886,88 @@ def test_round6_watches_run_csrf_and_frontend_caps_and_topbar_css(client):
     assert "#auth-slot {" in mobile_css and "display: contents;" in mobile_css
     assert ".auth-user-chip {" in mobile_css and "min-height: 44px;" in mobile_css
     assert ".topbar .btn-topbar {" in mobile_css and "min-height: 44px;" in mobile_css
+
+
+def test_round7_ascii_return_to_fragment_safe_error_and_frontend_hardening(client, monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+
+    from bidradar import singseq_platform as sp
+    from bidradar import web as web_mod
+
+    # 1. Non-ASCII return_to percent-encoded to RFC 6265 ASCII-safe cookie & 302 to platform.singseq.com
+    monkeypatch.setenv("VERCEL", "1")
+    login_res = client.get(
+        "/api/auth/login?return_to=%2F%3Fq%3D%E6%B5%8B%E8%AF%95",
+        follow_redirects=False,
+    )
+    assert login_res.status_code == 302
+    loc = login_res.headers["location"]
+    parsed_loc = urlparse(loc)
+    assert parsed_loc.scheme == "https"
+    assert parsed_loc.netloc == "platform.singseq.com"
+    assert parsed_loc.path == "/api/v1/oauth/authorize"
+    assert "login_init_failed" not in loc
+    return_cookies = [
+        c for c in login_res.headers.get_list("set-cookie") if c.startswith(f"{web_mod.OAUTH_RETURN_COOKIE}=")
+    ]
+    assert len(return_cookies) == 1
+    cookie_val = return_cookies[0].split("=", 1)[1].split(";", 1)[0].strip('"')
+    assert cookie_val == "/?q=%E6%B5%8B%E8%AF%95"
+    assert all(ord(ch) < 128 for ch in cookie_val)
+
+    # 2. Reject Unicode line/paragraph/format controls (Zl, Zp, Cf) in sanitize_return_to
+    for bad in (
+        "/\u2028/evil.example",
+        "/\u2029/evil.example",
+        "/\u200b/evil.example",
+        "/\u202e/evil.example",
+        "/%E2%80%A8/evil.example",
+        "/%E2%80%A9/evil.example",
+        "/%E2%80%8B/evil.example",
+    ):
+        assert sp.sanitize_return_to(bad) == "/", f"failed to reject {bad!r}"
+
+    assert sp.sanitize_return_to("/?q=测试") == "/?q=%E6%B5%8B%E8%AF%95"
+    assert sp.sanitize_return_to("/foo?q=测试#节") == "/foo?q=%E6%B5%8B%E8%AF%95#%E8%8A%82"
+
+    # 3. Fragment-safe _append_query_param unit + end-to-end callback test
+    assert web_mod._append_query_param("/foo#bar", "auth_error", "access_denied") == "/foo?auth_error=access_denied#bar"
+    assert (
+        web_mod._append_query_param("/foo?tab=watches#bar", "auth_error", "access_denied")
+        == "/foo?tab=watches&auth_error=access_denied#bar"
+    )
+
+    state_val = parse_qs(parsed_loc.query)["state"][0]
+    monkeypatch.delenv("VERCEL", raising=False)
+    client.cookies.clear()
+    client.cookies.set(web_mod.OAUTH_STATE_COOKIE, state_val)
+    client.cookies.set(web_mod.OAUTH_RETURN_COOKIE, "/foo#bar")
+    cb_err = client.get(f"/auth/callback?error=access_denied&state={state_val}", follow_redirects=False)
+    assert cb_err.status_code == 302
+    assert cb_err.headers["location"] == "/foo?auth_error=access_denied#bar"
+
+    # 4. Bounded AUTH_ERROR_MESSAGES allowlist & .auth-user-name ellipsis markup in app.js / styles.css
+    js = client.get("/static/app.js").text
+    assert "const AUTH_ERROR_MESSAGES = Object.freeze({" in js
+    assert "AUTH_ERROR_FALLBACK" in js
+    assert "`统一账号登录提示：${authError}`" not in js
+    for expected_code in (
+        *web_mod.OAUTH_CALLBACK_ERROR_ALLOWLIST.values(),
+        "oauth_error",
+        "login_init_failed",
+    ):
+        assert f"{expected_code}:" in js, f"missing allowlist entry for {expected_code}"
+    assert 'nameEl.className = "auth-user-name";' in js
+
+    css = client.get("/static/styles.css").text
+    assert ".auth-user-name {" in css
+    name_block = css[css.index(".auth-user-name {") : css.index("}", css.index(".auth-user-name {")) + 1]
+    assert "display: block;" in name_block
+    assert "overflow: hidden;" in name_block
+    assert "text-overflow: ellipsis;" in name_block
+    assert "white-space: nowrap;" in name_block
+    assert "min-width: 0;" in name_block
+    chip_block = css[css.index(".auth-user-chip {") : css.index("}", css.index(".auth-user-chip {")) + 1]
+    assert "display: inline-flex;" in chip_block
+    assert "min-width: 0;" in chip_block
+    assert "overflow: hidden;" in chip_block

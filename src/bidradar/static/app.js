@@ -3,6 +3,21 @@
   const SAVED_KEY = "bidradar.saved.v1";
   const LAST_SEARCH_KEY = "bidradar.last_search.v1";
   const MAX_WATCHES = 20;
+  const AUTH_ERROR_FALLBACK = "统一账号登录未完成，请稍后重试";
+  const AUTH_ERROR_MESSAGES = Object.freeze({
+    access_denied: "已取消统一账号授权登录",
+    login_required: "请先登录奇点序列统一账号后再试",
+    consent_required: "需要完成账号授权确认后方可登录",
+    interaction_required: "请重新发起登录以完成安全验证",
+    invalid_request: "登录请求参数无效，请重新发起登录",
+    invalid_scope: "登录授权范围配置异常，请稍后重试",
+    unauthorized_client: "当前应用尚未完成统一账号授权配置",
+    unsupported_response_type: "登录授权方式不受支持，请稍后重试",
+    server_error: "统一账号服务暂不可用，请稍后重试",
+    temporarily_unavailable: "统一账号服务繁忙，请稍后重试",
+    oauth_error: "统一账号登录未完成，请稍后重试",
+    login_init_failed: "登录发起失败，请稍后重试",
+  });
 
   const DEFAULT_WATCHES = [
     {
@@ -292,10 +307,14 @@
     slot.innerHTML = "";
     const auth = state.auth || {};
     if (auth.authenticated && auth.user) {
+      const displayName = auth.user.display_name || auth.user.user_id || "奇点序列用户";
       const chip = document.createElement("span");
       chip.className = "auth-user-chip";
-      chip.textContent = auth.user.display_name || auth.user.user_id || "奇点序列用户";
-      chip.title = auth.user.email || chip.textContent;
+      chip.title = auth.user.email || displayName;
+      const nameEl = document.createElement("span");
+      nameEl.className = "auth-user-name";
+      nameEl.textContent = displayName;
+      chip.appendChild(nameEl);
 
       const plansLink = document.createElement("a");
       plansLink.className = "btn btn-topbar";
@@ -345,7 +364,11 @@
     const params = new URLSearchParams(window.location.search);
     const authError = params.get("auth_error");
     if (authError) {
-      showToast(`统一账号登录提示：${authError}`);
+      const code = authError.trim().toLowerCase();
+      const message = Object.prototype.hasOwnProperty.call(AUTH_ERROR_MESSAGES, code)
+        ? AUTH_ERROR_MESSAGES[code]
+        : AUTH_ERROR_FALLBACK;
+      showToast(message);
       params.delete("auth_error");
       const nextSearch = params.toString();
       const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash || ""}`;
