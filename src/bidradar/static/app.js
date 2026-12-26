@@ -143,23 +143,41 @@
     const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
 
     function activate(tab) {
-      tabs.forEach((t) => t.setAttribute("aria-selected", t === tab ? "true" : "false"));
+      tabs.forEach((t) => {
+        const active = t === tab;
+        t.setAttribute("aria-selected", active ? "true" : "false");
+        t.setAttribute("tabindex", active ? "0" : "-1");
+      });
       panels.forEach((p) => {
         p.hidden = p.getAttribute("aria-labelledby") !== tab.id;
       });
     }
 
+    const initial = tabs.find((t) => t.getAttribute("aria-selected") === "true") || tabs[0];
+    if (initial) activate(initial);
+
     tabs.forEach((tab, idx) => {
       tab.addEventListener("click", () => activate(tab));
       tab.addEventListener("keydown", (e) => {
         if (e.key === "ArrowRight") {
+          e.preventDefault();
           const next = tabs[(idx + 1) % tabs.length];
-          next.focus();
           activate(next);
+          next.focus();
         } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
           const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
-          prev.focus();
           activate(prev);
+          prev.focus();
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          activate(tabs[0]);
+          tabs[0].focus();
+        } else if (e.key === "End") {
+          e.preventDefault();
+          const last = tabs[tabs.length - 1];
+          activate(last);
+          last.focus();
         }
       });
     });
@@ -1170,24 +1188,59 @@
     });
 
     const watchDialog = document.getElementById("watch-dialog");
+    const watchFormError = document.getElementById("watch-form-error");
+    const setWatchFormError = (msg) => {
+      if (!watchFormError) return;
+      if (msg) {
+        watchFormError.textContent = msg;
+        watchFormError.hidden = false;
+      } else {
+        watchFormError.textContent = "";
+        watchFormError.hidden = true;
+      }
+    };
     document.getElementById("new-watch-btn").addEventListener("click", () => {
       document.getElementById("watch-form").reset();
+      setWatchFormError("");
       watchDialog.showModal();
     });
-    document.getElementById("watch-cancel-btn").addEventListener("click", () => watchDialog.close());
+    document.getElementById("watch-cancel-btn").addEventListener("click", () => {
+      setWatchFormError("");
+      watchDialog.close();
+    });
+    ["w-name", "w-keywords"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("input", () => setWatchFormError(""));
+    });
 
     document.getElementById("watch-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const splitList = (val) => val.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      const nameInput = document.getElementById("w-name");
+      const keywordsInput = document.getElementById("w-keywords");
       const rule = {
-        name: document.getElementById("w-name").value.trim(),
-        keywords: splitList(document.getElementById("w-keywords").value),
+        name: nameInput.value.trim(),
+        keywords: splitList(keywordsInput.value),
         regions: splitList(document.getElementById("w-regions").value),
         sources: splitList(document.getElementById("w-sources").value),
         exclude: splitList(document.getElementById("w-exclude").value),
         min_amount: Number(document.getElementById("w-min-amount").value || 0),
         enabled: true,
       };
+      if (!rule.name || rule.name.includes("/")) {
+        const msg = rule.name ? "规则名称不能包含斜杠（/）" : "请填写有效的监控规则名称（不能仅为空白）";
+        setWatchFormError(msg);
+        showToast(msg);
+        nameInput.focus();
+        return;
+      }
+      if (!rule.keywords.length) {
+        const msg = "请至少填写一个有效关键词（不能仅为空白或分隔符）";
+        setWatchFormError(msg);
+        showToast(msg);
+        keywordsInput.focus();
+        return;
+      }
+      setWatchFormError("");
       const existingIdx = state.watches.findIndex((w) => w.name === rule.name);
       if (existingIdx >= 0) state.watches[existingIdx] = rule;
       else state.watches.unshift(rule);

@@ -6,7 +6,7 @@ import os
 import secrets
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Sequence
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode, urlparse, urlsplit
 
 import httpx
 
@@ -168,15 +168,17 @@ def create_pkce_pair() -> PkcePair:
 
 def sanitize_return_to(value: str | None, fallback: str = "/") -> str:
     """Allow only same-origin relative paths as post-login redirect targets."""
-    candidate = (value or "").strip()
-    if (
-        candidate.startswith("/")
-        and not candidate.startswith("//")
-        and "\\" not in candidate
-        and not any(ord(ch) < 32 for ch in candidate)
-    ):
-        return candidate
-    return fallback
+    if not value or not isinstance(value, str):
+        return fallback
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return fallback
+    candidate = value.strip()
+    if not candidate.startswith("/") or candidate.startswith("//") or "\\" in candidate:
+        return fallback
+    parsed = urlsplit(candidate)
+    if parsed.scheme or parsed.netloc:
+        return fallback
+    return candidate
 
 
 def build_authorize_url(

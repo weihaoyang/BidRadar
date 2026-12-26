@@ -1279,3 +1279,126 @@ def test_cli_whoami_json_error_and_sources_and_mcp_list_sources(monkeypatch, tmp
     mcp_ids = {item["id"] for item in mcp_sources}
     for expected in ("gd", "js", "zj", "worldbank", "ted", "ggzy"):
         assert expected in mcp_ids
+
+
+def test_round4_watch_validation_pydantic_bounds_and_no_store(client, monkeypatch):
+    # 1. Whitespace-only name, slash in name, and empty/whitespace keywords -> 422
+    assert client.post("/api/watches", json={"name": "   ", "keywords": ["AI"]}).status_code == 422
+    assert client.post("/api/watches", json={"name": "foo/bar", "keywords": ["AI"]}).status_code == 422
+    assert client.post("/api/watches", json={"name": "有效规则", "keywords": []}).status_code == 422
+    assert client.post("/api/watches", json={"name": "有效规则", "keywords": ["  ", "\t"]}).status_code == 422
+
+    # Valid rule trims whitespace around name & keywords and returns Cache-Control: no-store
+    ok_post = client.post(
+        "/api/watches",
+        json={"name": "  算力规则  ", "keywords": [" 人工智能 ", "", "  算力"]},
+    )
+    assert ok_post.status_code == 200
+    assert "no-store" in (ok_post.headers.get("cache-control") or "")
+    assert ok_post.json()["watch"]["name"] == "算力规则"
+    assert ok_post.json()["watch"]["keywords"] == ["人工智能", "算力"]
+
+    # GET / PATCH / DELETE /api/watches all return Cache-Control: no-store
+    get_res = client.get("/api/watches")
+    assert get_res.status_code == 200
+    assert "no-store" in (get_res.headers.get("cache-control") or "")
+
+    bad_patch = client.patch("/api/watches/算力规则", json={"keywords": ["   "]})
+    assert bad_patch.status_code == 422
+
+    ok_patch = client.patch("/api/watches/算力规则", json={"enabled": False})
+    assert ok_patch.status_code == 200
+    assert "no-store" in (ok_patch.headers.get("cache-control") or "")
+
+    del_res = client.delete("/api/watches/算力规则")
+    assert del_res.status_code == 200
+    assert "no-store" in (del_res.headers.get("cache-control") or "")
+
+    # Serverless anonymous GET /api/watches must also carry Cache-Control: no-store
+    monkeypatch.setenv("VERCEL", "1")
+    anon_get = client.get("/api/watches")
+    assert anon_get.status_code == 200
+    assert "no-store" in (anon_get.headers.get("cache-control") or "")
+    monkeypatch.delenv("VERCEL", raising=False)
+
+    # 2. Explicit Pydantic bounds on ExportRequest & WatchRunRequest
+    assert client.post("/api/export", json={"format": "csv", "days": 366}).status_code == 422
+    assert client.post("/api/export", json={"format": "csv", "days": -1}).status_code == 422
+    assert client.post("/api/export", json={"format": "csv", "limit": 0}).status_code == 422
+    assert client.post("/api/export", json={"format": "csv", "limit": 501}).status_code == 422
+    assert client.post("/api/export", json={"format": "csv", "rows": [{"id": str(i)} for i in range(1001)]}).status_code == 422
+
+    too_many_watches = [{"name": f"rule-{i}", "keywords": ["AI"]} for i in range(21)]
+    assert client.post("/api/watches/run", json={"watches": too_many_watches}).status_code == 422
+    assert client.post("/api/watches/run", json={"days": 366}).status_code == 422
+    assert client.post("/api/watches/run", json={"days": -1}).status_code == 422
+
+
+def test_round4_sanitize_return_to_control_chars_and_open_redirect(client, monkeypatch):
+    from bidradar import singseq_platform as sp
+
+    for bad in (
+        "/\t/evil.example",
+        "/\n/evil.example",
+        "/\r/evil.example",
+        "\t//evil.example",
+        "/\x00/evil.example",
+        "/\x7f/evil.example",
+        "/\\evil.example",
+        "//evil.example",
+        "https://evil.example",
+    ):
+        assert sp.sanitize_return_to(bad) == "/", f"failed to reject {bad!r}"
+
+    assert sp.sanitize_return_to("/?tab=watches") == "/?tab=watches"
+    assert sp.sanitize_return_to("/") == "/"
+
+    # End-to-end via /api/auth/login with %09 and %0A encoded control chars
+    monkeypatch.setenv("VERCEL", "1")
+    for encoded in ("%2F%09%2Fevil.example", "%2F%0A%2Fevil.example"):
+        res = client.get(f"/api/auth/login?return_to={encoded}", follow_redirects=False)
+        assert res.status_code == 302
+        return_cookies = [c for c in res.headers.get_list("set-cookie") if "bidradar_platform_oauth_return=" in c]
+        assert return_cookies
+        assert return_cookies[0].startswith(('bidradar_platform_oauth_return=/', 'bidradar_platform_oauth_return="/"'))
+        assert "evil.example" not in return_cookies[0]
+
+
+def test_round4_version_alignment_a11y_tabs_focus_and_dialog_footer(client):
+    from pathlib import Path
+
+    from bidradar import __version__
+
+    root = Path(__file__).resolve().parents[1]
+    assert __version__ == "1.1.0"
+    assert 'version = "1.1.0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert (root / "CHANGELOG.md").read_text(encoding="utf-8").splitlines()[2].startswith("## 1.1.0 ")
+    health = client.get("/api/health").json()
+    assert health["version"] == "1.1.0"
+
+    css = client.get("/static/styles.css").text
+    html = client.get("/").text
+    js = client.get("/static/app.js").text
+
+    # High-contrast focus-visible ring inside dark .topbar
+    assert ".topbar :focus-visible" in css
+    assert "#93c5fd" in css
+
+    # Complete ARIA Tabs with aria-controls & roving tabindex
+    for tab_id, panel_id, ti in (
+        ("tab-radar", "panel-radar", "0"),
+        ("tab-watches", "panel-watches", "-1"),
+        ("tab-saved", "panel-saved", "-1"),
+    ):
+        assert f'id="{tab_id}"' in html
+        assert f'aria-controls="{panel_id}"' in html
+        assert f'aria-controls="{panel_id}" tabindex="{ti}"' in html
+    assert 't.setAttribute("tabindex", active ? "0" : "-1")' in js
+
+    # Flush #watch-dialog footer outside <form id="watch-form"> & distinct header 关闭 button
+    dialog_section = html[html.index('id="watch-dialog"') : html.index("</dialog>", html.index('id="watch-dialog"'))]
+    assert 'aria-label="关闭弹窗">关闭</button>' in dialog_section
+    assert dialog_section.index("</form>", dialog_section.index('id="watch-form"')) < dialog_section.index('<footer class="dialog-footer">')
+    assert 'type="submit" form="watch-form"' in dialog_section
+    assert "if (!rule.name || rule.name.includes(\"/\"))" in js
+    assert "if (!rule.keywords.length)" in js

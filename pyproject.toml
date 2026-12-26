@@ -1,6 +1,6 @@
 [project]
 name = "bidradar"
-version = "0.1.0"
+version = "1.1.0"
 description = "BidRadar - 招投标数据获取 CLI + MCP（中国 + 海外公开源）"
 requires-python = ">=3.11"
 dependencies = [

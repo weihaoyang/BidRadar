@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
 from .config import db_path, is_serverless, load_config
@@ -123,15 +123,15 @@ SOURCE_METADATA: dict[str, dict[str, Any]] = {
 class ExportRequest(BaseModel):
     format: str = "csv"
     keyword: str = ""
-    days: int = 30
+    days: int = Field(default=30, ge=0, le=365)
     sources: str | list[str] | None = None
     region: str | None = None
-    min_amount: float | None = None
+    min_amount: float | None = Field(default=None, ge=0.0)
     since: str | None = None
     until: str | None = None
     mode: str = "auto"
-    limit: int = 100
-    rows: list[dict[str, Any]] | None = None
+    limit: int = Field(default=100, ge=1, le=500)
+    rows: list[dict[str, Any]] | None = Field(default=None, max_length=1000)
 
 
 class WatchRuleIn(BaseModel):
@@ -140,8 +140,26 @@ class WatchRuleIn(BaseModel):
     regions: list[str] = Field(default_factory=list)
     sources: list[str] = Field(default_factory=list)
     exclude: list[str] = Field(default_factory=list)
-    min_amount: float = 0.0
+    min_amount: float = Field(default=0.0, ge=0.0)
     enabled: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("规则名称不能为空")
+        if "/" in stripped:
+            raise ValueError("规则名称不能包含斜杠 '/'")
+        return stripped
+
+    @field_validator("keywords")
+    @classmethod
+    def validate_keywords(cls, v: list[str]) -> list[str]:
+        cleaned = [item.strip() for item in v if isinstance(item, str) and item.strip()]
+        if not cleaned:
+            raise ValueError("至少需要一个有效关键词")
+        return cleaned
 
 
 class WatchPatchIn(BaseModel):
@@ -150,13 +168,23 @@ class WatchPatchIn(BaseModel):
     regions: list[str] | None = None
     sources: list[str] | None = None
     exclude: list[str] | None = None
-    min_amount: float | None = None
+    min_amount: float | None = Field(default=None, ge=0.0)
+
+    @field_validator("keywords")
+    @classmethod
+    def validate_keywords(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        cleaned = [item.strip() for item in v if isinstance(item, str) and item.strip()]
+        if not cleaned:
+            raise ValueError("至少需要一个有效关键词")
+        return cleaned
 
 
 class WatchRunRequest(BaseModel):
-    watches: list[WatchRuleIn] | None = None
+    watches: list[WatchRuleIn] | None = Field(default=None, max_length=20)
     mode: str = "auto"
-    days: int = 14
+    days: int = Field(default=14, ge=0, le=365)
 
 
 class DetailRequest(BaseModel):
@@ -1440,6 +1468,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/watches")
     def api_list_watches(request: Request, response: Response) -> dict[str, Any]:
+        _apply_no_store(response)
         owner_id: str | None = None
         if is_serverless():
             user = _resolve_authenticated_user(request, response=response)
@@ -1457,6 +1486,7 @@ def create_app() -> FastAPI:
 
     @app.post("/api/watches")
     def api_add_watch(request: Request, response: Response, rule: WatchRuleIn) -> Any:
+        _apply_no_store(response)
         owner_id: str | None = None
         if is_serverless():
             user = _resolve_authenticated_user(request, response=response)
@@ -1481,6 +1511,7 @@ def create_app() -> FastAPI:
 
     @app.patch("/api/watches/{name}")
     def api_patch_watch(request: Request, response: Response, name: str, patch: WatchPatchIn) -> Any:
+        _apply_no_store(response)
         owner_id: str | None = None
         if is_serverless():
             user = _resolve_authenticated_user(request, response=response)
@@ -1507,6 +1538,7 @@ def create_app() -> FastAPI:
 
     @app.delete("/api/watches/{name}")
     def api_delete_watch(request: Request, response: Response, name: str) -> Any:
+        _apply_no_store(response)
         owner_id: str | None = None
         if is_serverless():
             user = _resolve_authenticated_user(request, response=response)

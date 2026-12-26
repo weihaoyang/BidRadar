@@ -111,6 +111,11 @@ a {
   border-block-end: 1px solid #1e2a45;
 }
 
+.topbar :focus-visible {
+  outline-color: #93c5fd;
+  outline-offset: 2px;
+}
+
 .topbar-inner {
   display: flex;
   flex-wrap: wrap;
@@ -1187,6 +1192,17 @@ dialog::backdrop {
 .watch-form {
   display: grid;
   gap: 0.75rem;
+}
+
+.watch-form-error {
+  margin: 0;
+  padding: 0.5rem 0.7rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: var(--danger);
+  font-size: 0.83rem;
+  font-weight: 600;
 }
 
 .toast {

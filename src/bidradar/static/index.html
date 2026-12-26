@@ -77,14 +77,14 @@
 
     <div class="tabs-shell">
       <div class="tablist" role="tablist" aria-label="BidRadar 工作台视图">
-        <button type="button" role="tab" id="tab-radar" aria-selected="true" class="tab-btn">
+        <button type="button" role="tab" id="tab-radar" aria-selected="true" aria-controls="panel-radar" tabindex="0" class="tab-btn">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="8"></circle>
             <path d="m21 21-4.3-4.3"></path>
           </svg>
           <span>标讯雷达检索</span>
         </button>
-        <button type="button" role="tab" id="tab-watches" aria-selected="false" class="tab-btn">
+        <button type="button" role="tab" id="tab-watches" aria-selected="false" aria-controls="panel-watches" tabindex="-1" class="tab-btn">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
             <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
@@ -92,7 +92,7 @@
           <span>监控规则台</span>
           <span class="tab-count" id="watch-count-badge">0</span>
         </button>
-        <button type="button" role="tab" id="tab-saved" aria-selected="false" class="tab-btn">
+        <button type="button" role="tab" id="tab-saved" aria-selected="false" aria-controls="panel-saved" tabindex="-1" class="tab-btn">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"></path>
           </svg>
@@ -334,10 +334,11 @@
       <header class="dialog-header">
         <h2 id="watch-dialog-title" class="dialog-title">新建监控规则</h2>
         <form method="dialog">
-          <button type="submit" value="cancel" class="btn btn-sm btn-outline" aria-label="关闭弹窗">取消</button>
+          <button type="submit" value="cancel" class="btn btn-sm btn-outline" aria-label="关闭弹窗">关闭</button>
         </form>
       </header>
       <form id="watch-form" class="dialog-body watch-form">
+        <p id="watch-form-error" class="watch-form-error" role="alert" hidden></p>
         <div class="field">
           <label for="w-name">规则名称 *</label>
           <input id="w-name" name="name" required placeholder="例如：华南人工智能与政务云" autofocus>
@@ -362,11 +363,11 @@
           <label for="w-min-amount">最低预算（元/对应币种）</label>
           <input id="w-min-amount" name="min_amount" type="number" min="0" step="10000" value="0">
         </div>
-        <div class="dialog-footer">
-          <button type="button" class="btn btn-outline" id="watch-cancel-btn">取消</button>
-          <button type="submit" class="btn btn-primary">保存规则</button>
-        </div>
       </form>
+      <footer class="dialog-footer">
+        <button type="button" class="btn btn-outline" id="watch-cancel-btn">取消</button>
+        <button type="submit" form="watch-form" class="btn btn-primary">保存规则</button>
+      </footer>
     </div>
   </dialog>
 
