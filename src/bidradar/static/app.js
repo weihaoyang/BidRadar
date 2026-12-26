@@ -418,6 +418,24 @@
       saveBtn.type = "button";
       saveBtn.className = "btn btn-sm btn-outline";
       if (isSavedView) {
+        const statusSelect = document.createElement("select");
+        statusSelect.className = "saved-status-select";
+        statusSelect.setAttribute("aria-label", "跟进状态");
+        statusSelect.style.cssText = "font-size:12px;padding:3px 6px;border-radius:6px;border:1px solid var(--border,#cbd5e1);background:var(--surface,#fff);color:inherit;";
+        ["待评估", "已跟进", "已投标", "已放弃"].forEach((st) => {
+          const opt = document.createElement("option");
+          opt.value = st;
+          opt.textContent = st;
+          if ((item.follow_status || "待评估") === st) opt.selected = true;
+          statusSelect.appendChild(opt);
+        });
+        statusSelect.addEventListener("change", () => {
+          item.follow_status = statusSelect.value;
+          saveStorage(SAVED_KEY, state.saved);
+          showToast(`已将标讯状态更新为「${statusSelect.value}」`);
+        });
+        tdActions.appendChild(statusSelect);
+
         saveBtn.textContent = "移除";
         saveBtn.addEventListener("click", () => {
           state.saved = state.saved.filter((s) => s.id !== item.id);
