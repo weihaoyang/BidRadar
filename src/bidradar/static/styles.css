@@ -176,7 +176,7 @@ a {
   font-weight: 500;
 }
 
-.btn-topbar {
+.topbar .btn-topbar {
   min-height: 36px;
   padding: 0.35rem 0.8rem;
   border-radius: 999px;
@@ -186,7 +186,7 @@ a {
   font-size: 0.82rem;
 }
 
-.btn-topbar:hover {
+.topbar .btn-topbar:hover {
   background: rgba(255, 255, 255, 0.18);
 }
 
@@ -197,13 +197,13 @@ a {
   flex-wrap: wrap;
 }
 
-.btn-auth-login {
+.topbar .btn-auth-login {
   background: var(--accent);
   border-color: rgba(147, 197, 253, 0.45);
   color: #ffffff;
 }
 
-.btn-auth-login:hover {
+.topbar .btn-auth-login:hover {
   background: var(--accent-hover);
 }
 
@@ -1233,6 +1233,65 @@ dialog::backdrop {
 @media (max-width: 640px) {
   .container {
     width: min(100%, 100% - 1.25rem);
+  }
+
+  .topbar {
+    padding-block: 0.35rem;
+  }
+
+  .topbar-inner {
+    gap: 0.35rem;
+  }
+
+  .brand {
+    gap: 0.5rem;
+  }
+
+  .brand-mark {
+    width: 30px;
+    height: 30px;
+  }
+
+  .brand-title {
+    font-size: 0.98rem;
+    line-height: 1.15;
+  }
+
+  .brand-sub {
+    font-size: 0.68rem;
+    line-height: 1.15;
+    margin-top: 0;
+  }
+
+  .topbar-actions {
+    width: 100%;
+    gap: 0.35rem;
+  }
+
+  #auth-slot {
+    display: contents;
+  }
+
+  .topbar .btn-topbar {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0.25rem 0.52rem;
+    font-size: 0.73rem;
+    gap: 0.25rem;
+  }
+
+  .status-pill-top {
+    min-height: 44px;
+    padding: 0.25rem 0.48rem;
+    font-size: 0.72rem;
+    gap: 0.3rem;
+  }
+
+  .auth-user-chip {
+    min-height: 44px;
+    max-width: 11ch;
+    padding: 0.25rem 0.55rem;
+    font-size: 0.73rem;
   }
 
   .tablist {

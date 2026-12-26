@@ -59,6 +59,18 @@ OAUTH_VERIFIER_COOKIE = "bidradar_platform_oauth_verifier"
 OAUTH_RETURN_COOKIE = "bidradar_platform_oauth_return"
 OAUTH_COOKIE_MAX_AGE = 600
 REFRESH_COOKIE_MAX_AGE = 60 * 60 * 24 * 30
+OAUTH_CALLBACK_ERROR_ALLOWLIST: dict[str, str] = {
+    "access_denied": "access_denied",
+    "login_required": "login_required",
+    "consent_required": "consent_required",
+    "interaction_required": "interaction_required",
+    "invalid_request": "invalid_request",
+    "invalid_scope": "invalid_scope",
+    "unauthorized_client": "unauthorized_client",
+    "unsupported_response_type": "unsupported_response_type",
+    "server_error": "server_error",
+    "temporarily_unavailable": "temporarily_unavailable",
+}
 
 
 def clear_search_cache() -> None:
@@ -326,8 +338,8 @@ def _clear_oauth_cookies(response: Response, *, secure: bool) -> None:
 
 def _set_session_cookies(response: Response, tokens: dict[str, Any], *, secure: bool) -> None:
     expires_in = max(int(tokens.get("expires_in") or 3600), 60)
-    access_token = str(tokens.get("access_token") or "")
-    refresh_token = str(tokens.get("refresh_token") or "")
+    access_token = str(tokens.get("access_token") or "").strip()
+    refresh_token = str(tokens.get("refresh_token") or "").strip()
     if access_token:
         response.set_cookie(
             key=ACCESS_COOKIE,
@@ -343,6 +355,16 @@ def _set_session_cookies(response: Response, tokens: dict[str, Any], *, secure: 
             key=REFRESH_COOKIE,
             value=refresh_token,
             max_age=REFRESH_COOKIE_MAX_AGE,
+            path="/",
+            httponly=True,
+            secure=secure,
+            samesite="lax",
+        )
+    else:
+        response.set_cookie(
+            key=REFRESH_COOKIE,
+            value="",
+            max_age=0,
             path="/",
             httponly=True,
             secure=secure,
@@ -1040,7 +1062,6 @@ def create_app() -> FastAPI:
             )
             response = RedirectResponse(url=authorize_location, status_code=302)
             _apply_no_store(response)
-            _clear_session_cookies(response, secure=secure)
             _set_oauth_cookies(
                 response,
                 state=state,
@@ -1049,9 +1070,9 @@ def create_app() -> FastAPI:
                 secure=secure,
             )
             return response
-        except (PlatformContractError, Exception) as exc:
+        except (PlatformContractError, Exception):
             sep = "&" if "?" in safe_return else "?"
-            target = f"{safe_return}{sep}{urlencode({'auth_error': str(exc)})}"
+            target = f"{safe_return}{sep}{urlencode({'auth_error': 'login_init_failed'})}"
             response = RedirectResponse(url=target, status_code=302)
             _apply_no_store(response)
             return response
@@ -1064,23 +1085,16 @@ def create_app() -> FastAPI:
         error: str = Query(""),
         error_description: str = Query(""),
     ) -> Response:
+        del error_description  # Never reflect arbitrary untrusted query text
         secure = _is_secure_cookie(request)
         return_to = sanitize_return_to(request.cookies.get(OAUTH_RETURN_COOKIE))
-        if error:
-            sep = "&" if "?" in return_to else "?"
-            err_msg = error_description.strip() or error.strip()
-            target = f"{return_to}{sep}{urlencode({'auth_error': err_msg})}"
-            response = RedirectResponse(url=target, status_code=302)
-            _apply_no_store(response)
-            _clear_oauth_cookies(response, secure=secure)
-            _clear_session_cookies(response, secure=secure)
-            return response
-
         expected_state = (request.cookies.get(OAUTH_STATE_COOKIE) or "").strip()
         verifier = (request.cookies.get(OAUTH_VERIFIER_COOKIE) or "").strip()
         clean_code = code.strip()
         clean_state = state.strip()
-        if not clean_code or not clean_state or not expected_state or not verifier:
+        clean_error = error.strip().lower()
+
+        if not clean_state or not expected_state:
             response = JSONResponse(
                 status_code=400,
                 content={
@@ -1104,6 +1118,27 @@ def create_app() -> FastAPI:
             _clear_oauth_cookies(response, secure=secure)
             return response
 
+        if clean_error:
+            safe_error = OAUTH_CALLBACK_ERROR_ALLOWLIST.get(clean_error, "oauth_error")
+            sep = "&" if "?" in return_to else "?"
+            target = f"{return_to}{sep}{urlencode({'auth_error': safe_error})}"
+            response = RedirectResponse(url=target, status_code=302)
+            _apply_no_store(response)
+            _clear_oauth_cookies(response, secure=secure)
+            return response
+
+        if not clean_code or not verifier:
+            response = JSONResponse(
+                status_code=400,
+                content={
+                    "detail": "登录回调缺少必要参数或授权请求已过期，请重新登录。",
+                    "reason_code": "identity_callback_incomplete",
+                },
+            )
+            _apply_no_store(response)
+            _clear_oauth_cookies(response, secure=secure)
+            return response
+
         try:
             cfg = resolve_platform_config(_request_origin(request))
             tokens = exchange_authorization_code(
@@ -1120,7 +1155,6 @@ def create_app() -> FastAPI:
             response = RedirectResponse(url=return_to, status_code=302)
             _apply_no_store(response)
             _clear_oauth_cookies(response, secure=secure)
-            _clear_session_cookies(response, secure=secure)
             _set_session_cookies(response, tokens, secure=secure)
             return response
         except PlatformAPIError as exc:
@@ -1134,7 +1168,6 @@ def create_app() -> FastAPI:
             )
             _apply_no_store(response)
             _clear_oauth_cookies(response, secure=secure)
-            _clear_session_cookies(response, secure=secure)
             return response
 
     @app.get("/api/auth/session")
@@ -1662,6 +1695,8 @@ def create_app() -> FastAPI:
         req: WatchRunRequest | None = None,
     ) -> dict[str, Any]:
         _apply_no_store(response)
+        if _is_cookie_or_browser_auth(request):
+            _assert_same_origin(request)
         payload = req or WatchRunRequest()
         if payload.watches is not None:
             watches = [w.model_dump() for w in payload.watches if w.enabled]

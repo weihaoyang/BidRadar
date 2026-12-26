@@ -1653,13 +1653,236 @@ def test_round5_watches_run_no_store_and_frontend_restore_and_dialog_polish(clie
     assert "setWatchFormError(msg)" in watch_form_validation
     assert "showToast(msg)" not in watch_form_validation
 
-    # 3. Workspace JSON restore validation & 20-rule cap
+    # 3. Workspace JSON restore validation & shared 20-rule cap
+    assert "const MAX_WATCHES = 20;" in js
     restore_start = js.index('restoreInput?.addEventListener("change"')
     restore_end = js.index('window.addEventListener("keydown"', restore_start)
     restore_block = js[restore_start:restore_end]
-    assert "MAX_WATCHES = 20" in restore_block
+    assert "state.watches.length >= MAX_WATCHES" in restore_block
     assert "trimmedName.length > 120 || trimmedName.includes(\"/\")" in restore_block
     assert "if (!keywords.length)" in restore_block
     assert "existingNames.has(trimmedName)" in restore_block
     assert "skippedInvalidWatches" in restore_block
     assert "skippedCappedWatches" in restore_block
+
+
+def _cookie_names(response) -> list[str]:
+    return [c.split("=", 1)[0].strip() for c in response.headers.get_list("set-cookie")]
+
+
+def test_round6_rfc6265_unique_set_cookie_and_callback_logout_csrf_hardening(client, monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+
+    from bidradar import singseq_platform as sp
+    from bidradar import web as web_mod
+
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_account_me",
+        lambda **kwargs: {
+            "id": "u_r6_1",
+            "name": "RFC用户",
+            "email": "r6@singseq.com",
+            "subject_id": "sub_r6",
+        },
+    )
+    monkeypatch.setattr(web_mod, "fetch_usage_balance", lambda **kwargs: [])
+    monkeypatch.setattr(web_mod, "revoke_oauth_token", lambda **kwargs: True)
+
+    # 1. GET /api/auth/login preserves active session cookies & emits unique Set-Cookie names
+    client.cookies.clear()
+    client.cookies.set(web_mod.ACCESS_COOKIE, "active_access_tok")
+    client.cookies.set(web_mod.REFRESH_COOKIE, "active_refresh_tok")
+    login_res = client.get("/api/auth/login?return_to=%2F", follow_redirects=False)
+    assert login_res.status_code == 302
+    login_names = _cookie_names(login_res)
+    assert len(login_names) == len(set(login_names))
+    assert web_mod.ACCESS_COOKIE not in login_names
+    assert web_mod.REFRESH_COOKIE not in login_names
+    state_val = parse_qs(urlparse(login_res.headers["location"]).query)["state"][0]
+
+    # 2. GET /auth/callback?error=access_denied WITHOUT valid state -> 400, zero session cookies cleared
+    client.cookies.clear()
+    client.cookies.set(web_mod.ACCESS_COOKIE, "active_access_tok")
+    client.cookies.set(web_mod.REFRESH_COOKIE, "active_refresh_tok")
+    err_no_state = client.get(
+        "/auth/callback?error=access_denied&error_description=phishing+injected+text",
+        follow_redirects=False,
+    )
+    assert err_no_state.status_code == 400
+    assert "no-store" in (err_no_state.headers.get("cache-control") or "")
+    err_no_state_names = _cookie_names(err_no_state)
+    assert len(err_no_state_names) == len(set(err_no_state_names))
+    assert web_mod.ACCESS_COOKIE not in err_no_state_names
+    assert web_mod.REFRESH_COOKIE not in err_no_state_names
+
+    # Mismatched state on ?error=... -> 400, zero session cookies cleared
+    client.cookies.set(web_mod.OAUTH_STATE_COOKIE, state_val)
+    err_bad_state = client.get(
+        "/auth/callback?error=access_denied&state=wrong_state",
+        follow_redirects=False,
+    )
+    assert err_bad_state.status_code == 400
+    assert web_mod.ACCESS_COOKIE not in _cookie_names(err_bad_state)
+    assert web_mod.REFRESH_COOKIE not in _cookie_names(err_bad_state)
+
+    # 3. GET /auth/callback?error=... WITH valid state -> bounded auth_error, never reflects error_description, preserves session
+    client.cookies.set(web_mod.OAUTH_STATE_COOKIE, state_val)
+    client.cookies.set(web_mod.OAUTH_VERIFIER_COOKIE, "v" * 48)
+    client.cookies.set(web_mod.OAUTH_RETURN_COOKIE, "/?tab=watches")
+    err_valid = client.get(
+        f"/auth/callback?error=access_denied&error_description=Injected+Spoof+Msg&state={state_val}",
+        follow_redirects=False,
+    )
+    assert err_valid.status_code == 302
+    assert err_valid.headers["location"] == "/?tab=watches&auth_error=access_denied"
+    assert "Injected" not in err_valid.headers["location"]
+    err_valid_names = _cookie_names(err_valid)
+    assert len(err_valid_names) == len(set(err_valid_names))
+    assert web_mod.ACCESS_COOKIE not in err_valid_names
+    assert web_mod.REFRESH_COOKIE not in err_valid_names
+
+    # Unknown error code maps to bounded "oauth_error"
+    client.cookies.set(web_mod.OAUTH_STATE_COOKIE, state_val)
+    client.cookies.set(web_mod.OAUTH_RETURN_COOKIE, "/")
+    err_unknown = client.get(
+        f"/auth/callback?error=arbitrary_untrusted_code&state={state_val}",
+        follow_redirects=False,
+    )
+    assert err_unknown.status_code == 302
+    assert err_unknown.headers["location"] == "/?auth_error=oauth_error"
+    assert web_mod.ACCESS_COOKIE not in _cookie_names(err_unknown)
+    assert web_mod.REFRESH_COOKIE not in _cookie_names(err_unknown)
+
+    # 4. Token-exchange failure on /auth/callback clears only OAuth cookies, never active session
+    monkeypatch.setattr(
+        web_mod,
+        "exchange_authorization_code",
+        lambda **kwargs: (_ for _ in ()).throw(sp.PlatformAPIError(502, "upstream_failed")),
+    )
+    client.cookies.set(web_mod.OAUTH_STATE_COOKIE, state_val)
+    client.cookies.set(web_mod.OAUTH_VERIFIER_COOKIE, "v" * 48)
+    client.cookies.set(web_mod.OAUTH_RETURN_COOKIE, "/")
+    fail_cb = client.get(f"/auth/callback?code=badcode&state={state_val}", follow_redirects=False)
+    assert fail_cb.status_code == 502
+    fail_names = _cookie_names(fail_cb)
+    assert len(fail_names) == len(set(fail_names))
+    assert web_mod.ACCESS_COOKIE not in fail_names
+    assert web_mod.REFRESH_COOKIE not in fail_names
+
+    # 5. GET /auth/callback WITH refresh_token -> RFC 6265 unique Set-Cookie names
+    monkeypatch.setattr(
+        web_mod,
+        "exchange_authorization_code",
+        lambda **kwargs: {
+            "access_token": "tok_r6_acc_1",
+            "refresh_token": "tok_r6_ref_1",
+            "expires_in": 3600,
+        },
+    )
+    client.cookies.set(web_mod.OAUTH_STATE_COOKIE, state_val)
+    client.cookies.set(web_mod.OAUTH_VERIFIER_COOKIE, "v" * 48)
+    client.cookies.set(web_mod.OAUTH_RETURN_COOKIE, "/?signed_in=1")
+    ok_with_ref = client.get(f"/auth/callback?code=good1&state={state_val}", follow_redirects=False)
+    assert ok_with_ref.status_code == 302
+    names_with_ref = _cookie_names(ok_with_ref)
+    assert len(names_with_ref) == len(set(names_with_ref))
+    assert web_mod.ACCESS_COOKIE in names_with_ref
+    assert web_mod.REFRESH_COOKIE in names_with_ref
+    ref_hdr_1 = [c for c in ok_with_ref.headers.get_list("set-cookie") if c.startswith(f"{web_mod.REFRESH_COOKIE}=")][0]
+    assert "tok_r6_ref_1" in ref_hdr_1
+    assert "Max-Age=0" not in ref_hdr_1
+
+    # 6. GET /auth/callback WITHOUT refresh_token -> RFC 6265 unique Set-Cookie names, single Max-Age=0 for REFRESH_COOKIE
+    monkeypatch.setattr(
+        web_mod,
+        "exchange_authorization_code",
+        lambda **kwargs: {
+            "access_token": "tok_r6_acc_only",
+            "expires_in": 3600,
+        },
+    )
+    client.cookies.set(web_mod.OAUTH_STATE_COOKIE, state_val)
+    client.cookies.set(web_mod.OAUTH_VERIFIER_COOKIE, "v" * 48)
+    client.cookies.set(web_mod.OAUTH_RETURN_COOKIE, "/")
+    ok_no_ref = client.get(f"/auth/callback?code=good2&state={state_val}", follow_redirects=False)
+    assert ok_no_ref.status_code == 302
+    names_no_ref = _cookie_names(ok_no_ref)
+    assert len(names_no_ref) == len(set(names_no_ref))
+    assert web_mod.ACCESS_COOKIE in names_no_ref
+    assert web_mod.REFRESH_COOKIE in names_no_ref
+    ref_hdr_2 = [c for c in ok_no_ref.headers.get_list("set-cookie") if c.startswith(f"{web_mod.REFRESH_COOKIE}=")][0]
+    assert "Max-Age=0" in ref_hdr_2
+
+    # 7. GET / POST / DELETE /api/auth/session -> RFC 6265 unique Set-Cookie names
+    monkeypatch.setattr(
+        web_mod,
+        "refresh_oauth_token",
+        lambda **kwargs: {
+            "access_token": "tok_r6_acc_rot",
+            "refresh_token": "tok_r6_ref_rot",
+            "expires_in": 3600,
+        },
+    )
+    client.cookies.clear()
+    client.cookies.set(web_mod.REFRESH_COOKIE, "tok_r6_ref_1")
+    r_get = client.get("/api/auth/session")
+    assert r_get.status_code == 200
+    assert len(_cookie_names(r_get)) == len(set(_cookie_names(r_get)))
+
+    r_post = client.post("/api/auth/session")
+    assert r_post.status_code == 200
+    assert len(_cookie_names(r_post)) == len(set(_cookie_names(r_post)))
+
+    r_del = client.delete("/api/auth/session")
+    assert r_del.status_code == 200
+    del_names = _cookie_names(r_del)
+    assert len(del_names) == len(set(del_names))
+
+
+def test_round6_watches_run_csrf_and_frontend_caps_and_topbar_css(client):
+    from bidradar import web as web_mod
+
+    client.cookies.clear()
+    client.cookies.set(web_mod.ACCESS_COOKIE, "tok_acc_run")
+
+    # 1. POST /api/watches/run cross-site CSRF -> 403 with Cache-Control: no-store
+    payload = {
+        "mode": "fallback",
+        "days": 14,
+        "watches": [{"name": "CSRF扫描规则", "keywords": ["算力"], "enabled": True}],
+    }
+    for bad_hdr in (
+        {"Origin": "https://evil.example"},
+        {"Origin": "null"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Referer": "https://evil.example/pwn.html"},
+    ):
+        res = client.post("/api/watches/run", json=payload, headers=bad_hdr)
+        assert res.status_code == 403, bad_hdr
+        assert "no-store" in (res.headers.get("cache-control") or "")
+
+    # Same-origin browser request succeeds
+    ok_same = client.post(
+        "/api/watches/run",
+        json=payload,
+        headers={"Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"},
+    )
+    assert ok_same.status_code == 200
+    assert "no-store" in (ok_same.headers.get("cache-control") or "")
+
+    # 2. Frontend MAX_WATCHES cap in #watch-form & enabled-only filtering in runWatches
+    js = client.get("/static/app.js").text
+    assert "const MAX_WATCHES = 20;" in js
+    assert "existingIdx < 0 && state.watches.length >= MAX_WATCHES" in js
+    assert "最多支持 ${MAX_WATCHES} 条监控规则，请先删除或编辑已有规则" in js
+    assert "state.watches.filter((w) => w.enabled)" in js
+
+    # 3. CSS pill cascade specificity & compact mobile topbar rules
+    css = client.get("/static/styles.css").text
+    assert ".topbar .btn-topbar {" in css
+    mobile_css = css[css.index("@media (max-width: 640px)") :]
+    assert "#auth-slot {" in mobile_css and "display: contents;" in mobile_css
+    assert ".auth-user-chip {" in mobile_css and "min-height: 44px;" in mobile_css
+    assert ".topbar .btn-topbar {" in mobile_css and "min-height: 44px;" in mobile_css

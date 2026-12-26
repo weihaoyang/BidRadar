@@ -2,6 +2,7 @@
   const WATCHES_KEY = "bidradar.watches.v1";
   const SAVED_KEY = "bidradar.saved.v1";
   const LAST_SEARCH_KEY = "bidradar.last_search.v1";
+  const MAX_WATCHES = 20;
 
   const DEFAULT_WATCHES = [
     {
@@ -275,7 +276,7 @@
           enabled: cw.enabled !== false,
         });
       });
-      state.watches = Array.from(byName.values());
+      state.watches = Array.from(byName.values()).slice(0, MAX_WATCHES);
       saveStorage(WATCHES_KEY, state.watches);
       updateCounts();
       renderWatches();
@@ -947,13 +948,16 @@
   }
 
   async function runWatches(subset) {
-    const targetWatches = subset || state.watches;
+    const targetWatches = (
+      subset ? subset.filter((w) => w.enabled) : state.watches.filter((w) => w.enabled)
+    ).slice(0, MAX_WATCHES);
     const btn = document.getElementById("run-watches-btn");
     btn.disabled = true;
     btn.textContent = "扫描中…";
     try {
       const res = await fetch("/api/watches/run", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           watches: targetWatches,
@@ -1127,7 +1131,6 @@
       try {
         const parsed = JSON.parse(await file.text());
         if (!parsed || typeof parsed !== "object") throw new Error("无效 JSON 对象");
-        const MAX_WATCHES = 20;
         const cleanList = (arr) => {
           if (!Array.isArray(arr)) return [];
           const seen = new Set();
@@ -1285,8 +1288,13 @@
         keywordsInput.focus();
         return;
       }
-      setWatchFormError("");
       const existingIdx = state.watches.findIndex((w) => w.name === rule.name);
+      if (existingIdx < 0 && state.watches.length >= MAX_WATCHES) {
+        setWatchFormError(`最多支持 ${MAX_WATCHES} 条监控规则，请先删除或编辑已有规则`);
+        nameInput.focus();
+        return;
+      }
+      setWatchFormError("");
       if (existingIdx >= 0) state.watches[existingIdx] = rule;
       else state.watches.unshift(rule);
       saveStorage(WATCHES_KEY, state.watches);
