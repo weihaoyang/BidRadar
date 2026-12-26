@@ -17,7 +17,7 @@
       name: "海外云合规与网络安全",
       keywords: ["Cloud", "Cybersecurity", "AI", "Digital", "网络安全"],
       regions: [],
-      sources: ["ted", "worldbank", "cebpub", "gd"],
+      sources: ["ted", "worldbank", "ggzy", "gd"],
       exclude: ["废标"],
       min_amount: 0,
       enabled: true,
@@ -28,10 +28,18 @@
     sources: [],
     selectedSources: new Set(),
     tenders: [],
+    lastSearchSummary: null,
     currentDetail: null,
     watches: loadStorage(WATCHES_KEY, DEFAULT_WATCHES),
     saved: loadStorage(SAVED_KEY, []),
     lastWatchHits: [],
+    auth: {
+      authenticated: false,
+      user: null,
+      balance: [],
+      product_code: "bidradar",
+      plans_url: "https://platform.singseq.com/account?product=bidradar&view=plans",
+    },
   };
   let activeSearchController = null;
   let searchSeq = 0;
@@ -182,6 +190,87 @@
     }
   }
 
+  // ---- SingSeq Platform Unified Account (Cookie BFF, zero tokens in localStorage) ----
+  function currentReturnTo() {
+    return `${window.location.pathname || "/"}${window.location.search || ""}`;
+  }
+
+  function renderAuthSlot() {
+    const slot = document.getElementById("auth-slot");
+    if (!slot) return;
+    slot.innerHTML = "";
+    const auth = state.auth || {};
+    if (auth.authenticated && auth.user) {
+      const chip = document.createElement("span");
+      chip.className = "auth-user-chip";
+      chip.textContent = auth.user.display_name || auth.user.user_id || "奇点序列用户";
+      chip.title = auth.user.email || chip.textContent;
+
+      const plansLink = document.createElement("a");
+      plansLink.className = "btn btn-topbar";
+      plansLink.href = safeHttpUrl(auth.plans_url) || "https://platform.singseq.com/account?product=bidradar&view=plans";
+      plansLink.target = "_blank";
+      plansLink.rel = "noopener noreferrer";
+      plansLink.textContent = "账户与方案";
+
+      const logoutBtn = document.createElement("button");
+      logoutBtn.type = "button";
+      logoutBtn.className = "btn btn-topbar";
+      logoutBtn.id = "auth-logout-btn";
+      logoutBtn.textContent = "退出登录";
+      logoutBtn.addEventListener("click", async () => {
+        logoutBtn.disabled = true;
+        try {
+          const res = await fetch("/api/auth/session", { method: "DELETE" });
+          const data = res.ok ? await res.json() : null;
+          state.auth = data || {
+            authenticated: false,
+            user: null,
+            balance: [],
+            product_code: "bidradar",
+            plans_url: "https://platform.singseq.com/account?product=bidradar&view=plans",
+          };
+          renderAuthSlot();
+          showToast("已退出奇点序列统一账号");
+        } catch {
+          logoutBtn.disabled = false;
+          showToast("退出登录请求失败，请稍后重试");
+        }
+      });
+
+      slot.append(chip, plansLink, logoutBtn);
+    } else {
+      const loginLink = document.createElement("a");
+      loginLink.className = "btn btn-topbar btn-auth-login";
+      loginLink.id = "auth-login-btn";
+      loginLink.href = `/api/auth/login?return_to=${encodeURIComponent(currentReturnTo())}`;
+      loginLink.textContent = "奇点序列统一账号";
+      slot.appendChild(loginLink);
+    }
+  }
+
+  async function loadAuthSession() {
+    const params = new URLSearchParams(window.location.search);
+    const authError = params.get("auth_error");
+    if (authError) {
+      showToast(`统一账号登录提示：${authError}`);
+      params.delete("auth_error");
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash || ""}`;
+      window.history.replaceState({}, "", nextUrl);
+    }
+    try {
+      const res = await fetch("/api/auth/session", { credentials: "same-origin" });
+      if (res.ok) {
+        const data = await res.json();
+        state.auth = data;
+      }
+    } catch {
+      // Keep default unauthenticated state
+    }
+    renderAuthSlot();
+  }
+
   // ---- Load Sources ----
   async function loadSources() {
     const srcRes = await fetch("/api/sources").then((r) => r.json());
@@ -204,9 +293,14 @@
     const daysText = daysEl?.selectedOptions?.[0]?.textContent || "最近 30 天";
     const region = document.getElementById("region-input")?.value.trim();
     const minAmt = Number(document.getElementById("min-amount-select")?.value || 0);
+    const since = document.getElementById("since-input")?.value.trim();
+    const until = document.getElementById("until-input")?.value.trim();
     const parts = [daysText, `已选 ${state.selectedSources.size} 个公开信源`];
     if (region) parts.push(`地区: ${region}`);
     if (minAmt > 0) parts.push(`预算 ≥ ${Math.round(minAmt / 10000)} 万`);
+    if (since && until) parts.push(`日期: ${since} ~ ${until}`);
+    else if (since) parts.push(`起始: ${since}`);
+    else if (until) parts.push(`截止: ${until}`);
     hint.textContent = parts.join(" · ");
   }
 
@@ -310,6 +404,7 @@
 
   function renderSearchResult(data) {
     const summary = data.summary || {};
+    state.lastSearchSummary = summary;
     const statuses = data.sources_status || [];
     const onlineCount = summary.online_sources_count ?? statuses.filter((s) => s.online).length;
     const totalSources = summary.total_sources_count ?? statuses.length;
@@ -329,7 +424,10 @@
     const info = summary.banner || {};
     banner.className = `status-banner status-${info.level === "live" ? "live" : "info"}`;
     document.getElementById("status-title").textContent = info.title || "实时多源检索完成";
-    document.getElementById("status-detail").textContent = info.detail || "";
+    const detailEl = document.getElementById("status-detail");
+    const detailText = info.detail || "";
+    detailEl.textContent = detailText;
+    detailEl.hidden = !detailText;
 
     const healthBox = document.getElementById("source-health-list");
     healthBox.innerHTML = "";
@@ -359,7 +457,19 @@
     tbody.innerHTML = "";
     if (!items.length) {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td colspan="6" class="empty-cell">${isSavedView ? "暂无已收藏标讯，可在检索结果中点击「收藏」。" : "当前筛选条件下未找到匹配标讯，请尝试调整关键词、地区或时间窗口。"}</td>`;
+      let emptyMsg = "当前筛选条件下未找到匹配标讯，请尝试调整关键词、地区或时间窗口。";
+      if (isSavedView) {
+        emptyMsg = "暂无已收藏标讯，可在检索结果中点击「收藏」。";
+      } else {
+        const minAmt = Number(document.getElementById("min-amount-select")?.value || 0);
+        const excludedUnannounced = Number(state.lastSearchSummary?.min_amount_excluded_unannounced || 0);
+        if (minAmt > 0) {
+          emptyMsg = excludedUnannounced > 0
+            ? `已因最低预算筛选排除了 ${excludedUnannounced} 条预算「未公布」的标讯；公开招标列表常不披露预算，建议将「最低预算」调回「不限金额」后重试。`
+            : "当前最低预算筛选会排除预算「未公布」的标讯，建议调低预算门槛或改选「不限金额」后重试。";
+        }
+      }
+      tr.innerHTML = `<td colspan="6" class="empty-cell">${escapeHtml(emptyMsg)}</td>`;
       tbody.appendChild(tr);
       return;
     }
@@ -415,6 +525,8 @@
 
       const tdActions = document.createElement("td");
       tdActions.className = "actions-cell";
+      const actionsGroup = document.createElement("div");
+      actionsGroup.className = "actions-group";
 
       const detailBtn = document.createElement("button");
       detailBtn.type = "button";
@@ -429,7 +541,6 @@
         const statusSelect = document.createElement("select");
         statusSelect.className = "saved-status-select";
         statusSelect.setAttribute("aria-label", "跟进状态");
-        statusSelect.style.cssText = "font-size:12px;padding:3px 6px;border-radius:6px;border:1px solid var(--border,#cbd5e1);background:var(--surface,#fff);color:inherit;";
         ["待评估", "已跟进", "已投标", "已放弃"].forEach((st) => {
           const opt = document.createElement("option");
           opt.value = st;
@@ -442,7 +553,7 @@
           saveStorage(SAVED_KEY, state.saved);
           showToast(`已将标讯状态更新为「${statusSelect.value}」`);
         });
-        tdActions.appendChild(statusSelect);
+        actionsGroup.appendChild(statusSelect);
 
         saveBtn.textContent = "移除";
         saveBtn.addEventListener("click", () => {
@@ -457,7 +568,8 @@
         saveBtn.addEventListener("click", () => toggleSave(item));
       }
 
-      tdActions.append(detailBtn, saveBtn);
+      actionsGroup.append(detailBtn, saveBtn);
+      tdActions.appendChild(actionsGroup);
       tr.append(tdDate, tdSource, tdTitle, tdRegion, tdAmount, tdActions);
       tbody.appendChild(tr);
     });
@@ -492,10 +604,11 @@
   async function openDetail(item) {
     state.currentDetail = item;
     const dialog = document.getElementById("detail-dialog");
-    renderDetailDrawer(item);
+    const shouldEnrich = Boolean(!item.content && safeHttpUrl(item.url));
+    renderDetailDrawer(item, { loading: shouldEnrich });
     dialog.showModal();
 
-    if (!item.content && safeHttpUrl(item.url)) {
+    if (shouldEnrich) {
       try {
         const res = await fetch("/api/detail", {
           method: "POST",
@@ -506,21 +619,31 @@
           const data = await res.json();
           if (data.tender && state.currentDetail?.id === item.id) {
             state.currentDetail = data.tender;
-            renderDetailDrawer(data.tender);
+            renderDetailDrawer(data.tender, { loading: false });
+            return;
           }
         }
       } catch {
         // Keep current item details
       }
+      if (state.currentDetail?.id === item.id) {
+        renderDetailDrawer(state.currentDetail, { loading: false });
+      }
     }
   }
 
-  function renderDetailDrawer(item) {
+  function renderDetailDrawer(item, options = {}) {
+    const isLoading = Boolean(options.loading);
+    const loadingEl = document.getElementById("detail-loading");
+    if (loadingEl) {
+      loadingEl.hidden = !isLoading;
+    }
     document.getElementById("detail-dialog-title").textContent = item.title || "标讯详情";
+    const idLabel = item.external_id || item.id || "";
     document.getElementById("detail-badges").innerHTML = `
       <span class="pill pill-muted">${escapeHtml(item.source_label || item.source || "")}</span>
       ${originBadgeHtml(item.origin)}
-      <span class="pill pill-muted">${escapeHtml(item.external_id || item.id || "")}</span>
+      <span class="pill pill-muted pill-id" title="${escapeHtml(idLabel)}">${escapeHtml(idLabel)}</span>
     `;
 
     const metaRows = [
@@ -614,7 +737,7 @@
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
       showToast(`已导出 ${rows.length} 条记录（${ext.toUpperCase()}）`);
     } catch (err) {
       showToast(`导出失败: ${err.message}`);
@@ -674,7 +797,7 @@
         updateCounts();
         renderWatches();
         renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
-        if (removed?.name) {
+        if (removed?.name && state.auth?.authenticated) {
           fetch(`/api/watches/${encodeURIComponent(removed.name)}`, { method: "DELETE" }).catch(() => {});
         }
       });
@@ -784,7 +907,7 @@
       state.selectedSources = new Set(state.sources.filter((s) => s.region === "Global").map((s) => s.id));
       renderSourcePills();
     });
-    ["days-select", "region-input", "min-amount-select"].forEach((id) => {
+    ["days-select", "region-input", "min-amount-select", "since-input", "until-input"].forEach((id) => {
       document.getElementById(id)?.addEventListener("change", updateFilterSummary);
       document.getElementById(id)?.addEventListener("input", updateFilterSummary);
     });
@@ -930,11 +1053,13 @@
       renderWatches();
       renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
       watchDialog.close();
-      fetch("/api/watches", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(rule),
-      }).catch(() => {});
+      if (state.auth?.authenticated) {
+        fetch("/api/watches", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(rule),
+        }).catch(() => {});
+      }
       showToast(`已保存监控规则：${rule.name}`);
     });
 
@@ -966,8 +1091,9 @@
       // ignore malformed cache
     }
 
-    // Run sources & search in parallel so cold start never serializes behind /api/sources
+    // Run auth session, sources & search in parallel so cold start never serializes behind /api/sources
     await Promise.allSettled([
+      loadAuthSession(),
       loadSources().catch(() => {
         showToast("公开信源列表加载缓慢，正在直接拉取标讯");
       }),

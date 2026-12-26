@@ -11,7 +11,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "db": "./data/bidradar.db",
     "keywords": ["信息化", "人工智能", "网络安全"],
     "sources": {
-        "cebpub": True,
+        "cebpub": False,
         "ggzy": True,
         "ccgp": False,
         "ted": True,

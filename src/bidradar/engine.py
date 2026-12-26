@@ -54,7 +54,7 @@ class Engine:
     def enabled_sources(self) -> list[str]:
         configured = self.config.get("sources") or {}
         names = list(SOURCE_REGISTRY) + list(self.yaml_configs)
-        defaults = {"cebpub", "ggzy", "ted", "worldbank", "gd", "js", "zj"}
+        defaults = {"ggzy", "ted", "worldbank", "gd", "js", "zj"}
         return [name for name in names if configured.get(name, name in defaults)]
 
     def get_source(self, name: str, **kwargs):
@@ -160,8 +160,20 @@ class Engine:
             if exclude:
                 results = [item for item in results if not contains_any(item.title, exclude)]
 
-        unique = {item.id: item for item in results}
-        ordered = sorted(unique.values(), key=lambda item: item.publish_date or "", reverse=True)
+        unique_by_id = {item.id: item for item in results}
+        deduped: list[Tender] = []
+        seen_sig: set[tuple[str, str, str]] = set()
+        for item in unique_by_id.values():
+            sig = (
+                str(item.source or "").strip().lower(),
+                " ".join(str(item.title or "").split()).lower(),
+                str(item.publish_date or "").strip(),
+            )
+            if sig in seen_sig:
+                continue
+            seen_sig.add(sig)
+            deduped.append(item)
+        ordered = sorted(deduped, key=lambda item: item.publish_date or "", reverse=True)
         return ordered[:limit], warnings
 
     def sync(

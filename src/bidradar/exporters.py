@@ -37,6 +37,7 @@ EXPORT_FIELDS = [
     "summary",
     "content",
     "attachments",
+    "follow_status",
 ]
 
 
@@ -53,6 +54,7 @@ def normalize_export_row(row: dict[str, Any]) -> dict[str, Any]:
         )
     elif not isinstance(attachments, str):
         item["attachments"] = str(attachments)
+    item["follow_status"] = str(item.get("follow_status") or "")
     return item
 
 

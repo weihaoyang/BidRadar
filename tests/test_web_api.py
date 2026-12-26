@@ -64,10 +64,9 @@ def test_static_ui_and_health(client):
     data = health.json()
     assert data["status"] == "ok"
     assert data["storage"]["backend"] == "sqlite_local"
+    assert "sqlite_path" not in data["storage"]
     assert "postgres_configured" not in data["storage"]
-    assert "POSTGRES_URL" not in data["optional_env"]
-    assert data["optional_env"]["SAM_API_KEY"] is False
-    assert data["optional_env"]["BIDRADAR_DB"] is True
+    assert "optional_env" not in data
 
 
 def test_health_reports_sqlite_tmp_in_serverless(monkeypatch):
@@ -80,8 +79,9 @@ def test_health_reports_sqlite_tmp_in_serverless(monkeypatch):
     data = res.json()
     assert data["serverless"] is True
     assert data["storage"]["backend"] == "sqlite_tmp"
-    assert data["storage"]["sqlite_path"].replace("\\", "/") == "/tmp/bidradar.db"
+    assert "sqlite_path" not in data["storage"]
     assert "postgres_configured" not in data["storage"]
+    assert "optional_env" not in data
 
 
 def test_sources_endpoint(client):
@@ -92,6 +92,7 @@ def test_sources_endpoint(client):
         assert expected in sources
     assert sources["worldbank"]["optional"] is False
     assert sources["worldbank"]["key_configured"] is True
+    assert sources["cebpub"]["enabled"] is False
     assert sources["sam"]["optional"] is True
     assert sources["sam"]["key_configured"] is False
 
@@ -329,3 +330,451 @@ def test_app_js_url_sanitization_and_search_abort_guards(client):
         )
         proc = subprocess.run([node_bin, "-e", probe], capture_output=True, text=True, check=True)
         assert "OK" in proc.stdout
+
+    # P1-6: revokeObjectURL is deferred
+    assert "setTimeout(() => URL.revokeObjectURL(url), 1500)" in js
+    # SingSeq unified account chip without localStorage token storage
+    assert "/api/auth/session" in js
+    assert "/api/auth/login" in js
+
+
+def test_ssrf_blocked_on_detail_endpoint_and_validator(client, monkeypatch):
+    # Metadata IP, loopback, file scheme, non-allowlisted external domain all return HTTP 400
+    for bad_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:8000/api/health",
+        "file:///etc/passwd",
+        "https://evil.example.com/steal",
+        "https://www.ggzy.gov.cn:8443/notice/1",
+        "https://user:pass@www.ggzy.gov.cn/notice/1",
+    ):
+        res = client.post(
+            "/api/detail",
+            json={
+                "tender": {
+                    "id": "x",
+                    "source": "ggzy",
+                    "title": "t",
+                    "url": bad_url,
+                }
+            },
+        )
+        assert res.status_code == 400, f"Expected 400 for {bad_url}, got {res.status_code}"
+
+    # DNS rebinding / private IP resolution for an allowlisted host MUST also be rejected
+    import socket as _socket
+
+    def fake_getaddrinfo(host, port, type=0):
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443))]
+
+    monkeypatch.setattr(_socket, "getaddrinfo", fake_getaddrinfo)
+    rebind_res = client.post(
+        "/api/detail",
+        json={
+            "tender": {
+                "id": "ggzy:rebind",
+                "source": "ggzy",
+                "title": "Rebind test",
+                "url": "https://www.ggzy.gov.cn/information/html/a/1.shtml",
+            },
+            "enrich": True,
+        },
+    )
+    assert rebind_res.status_code == 400
+
+
+def test_detail_footer_noise_does_not_overwrite_summary():
+    from bidradar.detail import _parse_generic, enrich_tender
+
+    noisy_html = """
+    <html><body>
+      <div class="content">
+        网站地图 | 网站声明 | 联系我们
+        主办单位：某中心 版权所有 京ICP备12345678号 政府网站找错
+      </div>
+    </body></html>
+    """
+    parsed = _parse_generic(noisy_html, "https://www.ggzy.gov.cn/deal/1.html")
+    assert parsed.content == ""
+
+    tender = Tender(
+        source="ggzy",
+        external_id="n1",
+        title="某政务云招标公告",
+        summary="已有干净摘要，不应被页脚覆盖",
+        url="https://www.ggzy.gov.cn/deal/1.html",
+    )
+    # Simulate fetch_detail returning noisy boilerplate
+    import bidradar.detail as detail_mod
+
+    orig_fetch = detail_mod.fetch_detail
+    detail_mod.fetch_detail = lambda _t: detail_mod.Detail(
+        content="网站地图\n网站声明\n版权所有",
+    )
+    try:
+        enriched = enrich_tender(tender)
+        assert enriched.content is None
+        assert enriched.summary == "已有干净摘要，不应被页脚覆盖"
+    finally:
+        detail_mod.fetch_detail = orig_fetch
+
+
+def test_multi_keyword_watch_or_matching_and_dedupe(client, monkeypatch):
+    def fake_search(self, keyword, days=7, sources=None, limit=50, apply_config_filters=True, timeout=None, fast=False):
+        today = date.today().isoformat()
+        if keyword == "人工智能":
+            return [
+                Tender(
+                    source="gd",
+                    external_id="AI-1",
+                    title="广东省人工智能算力平台项目",
+                    publish_date=today,
+                    region="广东省",
+                    url="https://ygp.gdzwfw.gov.cn/#/44/detail?noticeId=AI-1",
+                ),
+                Tender(
+                    source="gd",
+                    external_id="DUP-1",
+                    title="共享重复公告",
+                    publish_date=today,
+                    region="广东省",
+                    url="https://ygp.gdzwfw.gov.cn/#/44/detail?noticeId=DUP-1",
+                ),
+            ], []
+        if keyword == "网络安全":
+            return [
+                Tender(
+                    source="zj",
+                    external_id="SEC-1",
+                    title="浙江省政务网络安全升级项目",
+                    publish_date=today,
+                    region="浙江省",
+                    url="https://ggzy.zj.gov.cn/detail/SEC-1",
+                ),
+                # Same (source, title, publish_date) with different id should be deduplicated
+                Tender(
+                    source="gd",
+                    external_id="DUP-2",
+                    title="共享重复公告",
+                    publish_date=today,
+                    region="广东省",
+                    url="https://ygp.gdzwfw.gov.cn/#/44/detail?noticeId=DUP-2",
+                ),
+            ], []
+        return [], []
+
+    monkeypatch.setattr(Engine, "search", fake_search)
+    res = client.post(
+        "/api/watches/run",
+        json={
+            "mode": "live",
+            "days": 14,
+            "watches": [
+                {
+                    "name": "AI 或 安全",
+                    "keywords": ["人工智能", "网络安全"],
+                    "regions": [],
+                    "sources": ["gd", "zj"],
+                    "exclude": [],
+                    "min_amount": 0,
+                    "enabled": True,
+                }
+            ],
+        },
+    )
+    assert res.status_code == 200
+    runs = res.json()["runs"]
+    assert len(runs) == 1
+    titles = {t["title"] for t in runs[0]["tenders"]}
+    assert "广东省人工智能算力平台项目" in titles
+    assert "浙江省政务网络安全升级项目" in titles
+    assert runs[0]["matched"] == 2
+
+
+def test_follow_status_exported_in_csv_and_xlsx(client):
+    import csv
+
+    rows = [
+        {
+            "id": "gd:fs-1",
+            "source": "gd",
+            "title": "带跟进状态的收藏标讯",
+            "publish_date": date.today().isoformat(),
+            "region": "广东省",
+            "amount": 3_000_000,
+            "currency": "CNY",
+            "follow_status": "已投标",
+        }
+    ]
+    csv_res = client.post("/api/export", json={"format": "csv", "rows": rows})
+    assert csv_res.status_code == 200
+    parsed = list(csv.DictReader(io.StringIO(csv_res.content.decode("utf-8-sig"))))
+    assert parsed[0]["follow_status"] == "已投标"
+
+    xlsx_res = client.post("/api/export", json={"format": "xlsx", "rows": rows})
+    assert xlsx_res.status_code == 200
+    wb = load_workbook(io.BytesIO(xlsx_res.content))
+    ws_rows = list(wb["tenders"].iter_rows(values_only=True))
+    header = ws_rows[0]
+    assert "follow_status" in header
+    assert ws_rows[1][header.index("follow_status")] == "已投标"
+
+
+def test_min_amount_unannounced_hint_and_dedupe_in_search(client, monkeypatch):
+    today = date.today().isoformat()
+
+    def fake_search(self, keyword, days=7, sources=None, limit=50, apply_config_filters=True, timeout=None, fast=False):
+        return [
+            Tender(
+                source="ted",
+                external_id="T-1",
+                title="EU Cloud Platform",
+                publish_date=today,
+                amount=None,
+                currency="EUR",
+                url="https://ted.europa.eu/en/notice/T-1",
+            ),
+            Tender(
+                source="ted",
+                external_id="T-2",
+                title="EU Cloud Platform",
+                publish_date=today,
+                amount=None,
+                currency="EUR",
+                url="https://ted.europa.eu/en/notice/T-2",
+            ),
+        ], []
+
+    monkeypatch.setattr(Engine, "search", fake_search)
+    res_all = client.get("/api/search", params={"mode": "live", "sources": "ted"})
+    assert res_all.status_code == 200
+    assert res_all.json()["total"] == 1  # deduplicated by (source, title, publish_date)
+
+    res_amt = client.get("/api/search", params={"mode": "live", "sources": "ted", "min_amount": 1_000_000})
+    assert res_amt.status_code == 200
+    data = res_amt.json()
+    assert data["total"] == 0
+    assert data["summary"]["min_amount_excluded_unannounced"] == 1
+    assert "未公布" in data["summary"]["banner"]["detail"]
+
+
+def test_singseq_platform_sdk_guardrails_and_bff_routes(client, monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+
+    from bidradar import singseq_platform as sp
+    from bidradar import web as web_mod
+
+    # 3 SDK contract guardrails
+    with pytest.raises(sp.PlatformContractError) as exc1:
+        sp.assert_platform_base_url("https://id.singseq.com")
+    assert exc1.value.code == "forbidden_direct_idp_base_url"
+
+    with pytest.raises(sp.PlatformContractError) as exc2:
+        sp.assert_platform_base_url("https://app.singseq.com")
+    assert exc2.value.code == "retired_legacy_base_url"
+
+    for bad_client in ("quant-arena", "singseq-platform", "app-built-in", "singseq-website"):
+        with pytest.raises(sp.PlatformContractError) as exc3:
+            sp.assert_product_oauth_client_id(bad_client)
+        assert exc3.value.code == "forbidden_casdoor_client_id"
+
+    assert sp.sanitize_return_to("//evil.example") == "/"
+    assert sp.sanitize_return_to("https://evil.example") == "/"
+    assert sp.sanitize_return_to("/?tab=watches") == "/?tab=watches"
+
+    # 1. GET /api/auth/login -> 302 to platform.singseq.com S256 PKCE + Secure cookies in serverless
+    monkeypatch.setenv("VERCEL", "1")
+    login_res = client.get("/api/auth/login?return_to=%2F", follow_redirects=False)
+    assert login_res.status_code == 302
+    loc = login_res.headers["location"]
+    parsed_loc = urlparse(loc)
+    assert parsed_loc.scheme == "https"
+    assert parsed_loc.netloc == "platform.singseq.com"
+    assert parsed_loc.path == "/api/v1/oauth/authorize"
+    qs = parse_qs(parsed_loc.query)
+    assert qs["client_id"] == ["0d2b0141ccf54d339c88707cd4e9f4bf"]
+    assert qs["code_challenge_method"] == ["S256"]
+    assert qs["response_type"] == ["code"]
+    assert "account.read" in qs["scope"][0] and "usage.write" in qs["scope"][0]
+    set_cookies = login_res.headers.get_list("set-cookie")
+    state_cookie = [c for c in set_cookies if "bidradar_platform_oauth_state=" in c][0]
+    assert "HttpOnly" in state_cookie
+    assert "Secure" in state_cookie
+    assert "samesite=lax" in state_cookie.lower()
+
+    # 2. GET /auth/callback validates state & exchanges code
+    state_val = qs["state"][0]
+    monkeypatch.delenv("VERCEL", raising=False)
+    client.cookies.clear()
+    client.cookies.set(web_mod.OAUTH_STATE_COOKIE, state_val)
+    client.cookies.set(web_mod.OAUTH_VERIFIER_COOKIE, "v" * 48)
+    client.cookies.set(web_mod.OAUTH_RETURN_COOKIE, "/?ok=1")
+
+    # Unauthenticated session before callback
+    anon_session = client.get("/api/auth/session")
+    assert anon_session.status_code == 200
+    anon_body = anon_session.json()
+    assert anon_body["authenticated"] is False
+    assert anon_body["product_code"] == "bidradar"
+    assert "platform.singseq.com/account?product=bidradar" in anon_body["plans_url"]
+
+    bad_cb = client.get("/auth/callback?code=abc&state=wrong", follow_redirects=False)
+    assert bad_cb.status_code == 400
+
+    monkeypatch.setattr(
+        web_mod,
+        "exchange_authorization_code",
+        lambda **kwargs: {
+            "access_token": "tok_access_123",
+            "refresh_token": "tok_refresh_456",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        },
+    )
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_account_me",
+        lambda **kwargs: {
+            "id": "u_bidradar_1",
+            "name": "测试采购经理",
+            "email": "pm@singseq.com",
+            "subject_id": "sub_1",
+        },
+    )
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_usage_balance",
+        lambda **kwargs: [{"id": "b1", "product_code": "bidradar", "metric": "watch_scan", "remaining": 100}],
+    )
+
+    client.cookies.set(web_mod.OAUTH_STATE_COOKIE, state_val)
+    client.cookies.set(web_mod.OAUTH_VERIFIER_COOKIE, "v" * 48)
+    client.cookies.set(web_mod.OAUTH_RETURN_COOKIE, "/?ok=1")
+    ok_cb = client.get(f"/auth/callback?code=goodcode&state={state_val}", follow_redirects=False)
+    assert ok_cb.status_code == 302
+    assert ok_cb.headers["location"] == "/?ok=1"
+
+    # 3. GET /api/auth/session (authenticated via cookies set by /auth/callback)
+    authed_session = client.get("/api/auth/session")
+    assert authed_session.status_code == 200
+    authed_body = authed_session.json()
+    assert authed_body["authenticated"] is True
+    assert authed_body["user"]["display_name"] == "测试采购经理"
+    assert authed_body["balance"][0]["remaining"] == 100
+
+    # 4. POST /api/auth/session refresh + DELETE /api/auth/session logout
+    monkeypatch.setattr(
+        web_mod,
+        "refresh_oauth_token",
+        lambda **kwargs: {
+            "access_token": "tok_access_new",
+            "refresh_token": "tok_refresh_new",
+            "expires_in": 3600,
+        },
+    )
+    ref_res = client.post("/api/auth/session")
+    assert ref_res.status_code == 200
+    assert ref_res.json()["authenticated"] is True
+
+    revoked = []
+    monkeypatch.setattr(web_mod, "revoke_oauth_token", lambda **kwargs: revoked.append(kwargs["token"]) or True)
+    del_res = client.delete("/api/auth/session")
+    assert del_res.status_code == 200
+    assert del_res.json()["authenticated"] is False
+    assert revoked == ["tok_refresh_new"]
+
+    # 5. POST /api/auth/device Device Flow init
+    monkeypatch.setattr(
+        web_mod,
+        "initiate_device_authorization",
+        lambda **kwargs: {
+            "device_code": "dev_123",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://platform.singseq.com/device",
+            "expires_in": 600,
+            "interval": 5,
+        },
+    )
+    dev_res = client.post("/api/auth/device", json={})
+    assert dev_res.status_code == 200
+    assert dev_res.json()["user_code"] == "ABCD-1234"
+    assert dev_res.json()["product_code"] == "bidradar"
+
+
+def test_search_skips_300s_cache_when_majority_sources_fail(client, monkeypatch):
+    calls = {"count": 0}
+    from bidradar import web as web_mod
+
+    def flaky_search(self, keyword, days=7, sources=None, limit=50, apply_config_filters=True, timeout=None, fast=False):
+        calls["count"] += 1
+        live_hit = Tender(
+            source="ted",
+            external_id=f"T-{calls['count']}",
+            title="Live TED Notice",
+            publish_date=date.today().isoformat(),
+            url="https://ted.europa.eu/en/notice/T-1",
+        )
+        # 2 out of 3 sources fail (>50%) -> must NOT be written to 300s cache
+        warnings = [
+            {"source": "ggzy", "error": "timeout"},
+            {"source": "gd", "error": "timeout"},
+        ]
+        return [live_hit], warnings
+
+    monkeypatch.setattr(Engine, "search", flaky_search)
+    monkeypatch.setattr(web_mod, "_ORIG_ENGINE_SEARCH", flaky_search)
+
+    r1 = client.get("/api/search", params={"mode": "live", "sources": "ted,ggzy,gd"})
+    r2 = client.get("/api/search", params={"mode": "live", "sources": "ted,ggzy,gd"})
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r2.json()["cache_hit"] is False
+    assert calls["count"] == 2
+
+
+def test_detail_redirect_hop_ssrf_blocked(monkeypatch):
+    import socket as _socket
+    import httpx
+    from bidradar import detail as detail_mod
+
+    monkeypatch.setattr(
+        _socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+
+    orig_client_cls = httpx.Client
+
+    def fake_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return orig_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", fake_client)
+    with pytest.raises(detail_mod.URLValidationError):
+        detail_mod._fetch_http("https://www.ggzy.gov.cn/deal/1.html")
+
+
+def test_serverless_watches_block_anonymous_writes_and_cors_restricted(client, monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    list_res = client.get("/api/watches")
+    assert list_res.status_code == 200
+    assert list_res.json()["watches"] == []
+    assert list_res.json()["storage"] == "browser_local"
+
+    add_res = client.post(
+        "/api/watches",
+        json={"name": "anon-rule", "keywords": ["AI"]},
+    )
+    assert add_res.status_code == 401
+
+    del_res = client.delete("/api/watches/anon-rule")
+    assert del_res.status_code == 401
+
+    # CORS must NOT echo untrusted origin or wildcard *
+    cors_bad = client.get("/api/health", headers={"Origin": "https://evil.example"})
+    assert cors_bad.headers.get("access-control-allow-origin") is None
+
+    cors_ok = client.get("/api/health", headers={"Origin": "https://bidradar-eight.vercel.app"})
+    assert cors_ok.headers.get("access-control-allow-origin") == "https://bidradar-eight.vercel.app"

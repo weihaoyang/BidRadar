@@ -3,23 +3,43 @@ from __future__ import annotations
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
 from .config import db_path, is_serverless, load_config
-from .detail import enrich_tender, tender_from_row
+from .detail import URLValidationError, enrich_tender, tender_from_row, validate_detail_url
 from .engine import SOURCE_LABELS, Engine
 from .exporters import export_bytes
 from .fallback import get_curated_by_id, search_curated
 from .models import Tender
+from .singseq_platform import (
+    PlatformAPIError,
+    PlatformContractError,
+    SingSeqPlatformConfig,
+    build_authorize_url,
+    create_pkce_pair,
+    exchange_authorization_code,
+    fetch_account_me,
+    fetch_usage_balance,
+    initiate_device_authorization,
+    plans_url,
+    poll_device_token,
+    random_oauth_state,
+    refresh_oauth_token,
+    resolve_platform_config,
+    revoke_oauth_token,
+    sanitize_return_to,
+)
 from .textutil import contains_any
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -28,6 +48,14 @@ _MAX_SEARCH_CACHE_ENTRIES = 64
 _CACHE_LOCK = threading.Lock()
 _SEARCH_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 _ORIG_ENGINE_SEARCH = Engine.search
+
+ACCESS_COOKIE = "bidradar_platform_access"
+REFRESH_COOKIE = "bidradar_platform_refresh"
+OAUTH_STATE_COOKIE = "bidradar_platform_oauth_state"
+OAUTH_VERIFIER_COOKIE = "bidradar_platform_oauth_verifier"
+OAUTH_RETURN_COOKIE = "bidradar_platform_oauth_return"
+OAUTH_COOKIE_MAX_AGE = 600
+REFRESH_COOKIE_MAX_AGE = 60 * 60 * 24 * 30
 
 
 def clear_search_cache() -> None:
@@ -39,7 +67,7 @@ SOURCE_METADATA: dict[str, dict[str, Any]] = {
     "cebpub": {
         "region": "CN",
         "requires_key": None,
-        "description": "全国招标投标公共服务平台公开接口，覆盖央企与省市平台",
+        "description": "全国招标投标公共服务平台（上游常限流/405，按需手动勾选启用）",
     },
     "ggzy": {
         "region": "CN",
@@ -123,6 +151,186 @@ class DetailRequest(BaseModel):
     id: str | None = None
     tender: dict[str, Any] | None = None
     enrich: bool = True
+
+
+class DeviceFlowRequest(BaseModel):
+    device_code: str | None = None
+
+
+def _request_origin(request: Request) -> str:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    if host:
+        return f"{proto}://{host}"
+    return f"{request.url.scheme}://{request.url.netloc}"
+
+
+def _is_secure_cookie(request: Request) -> bool:
+    if is_serverless():
+        return True
+    if os.getenv("BIDRADAR_SECURE_COOKIES", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").split(",")[0].strip().lower()
+    return proto == "https"
+
+
+def _apply_no_store(response: Response) -> Response:
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+
+def _set_oauth_cookies(
+    response: Response,
+    *,
+    state: str,
+    verifier: str,
+    return_to: str,
+    secure: bool,
+) -> None:
+    for name, value in (
+        (OAUTH_STATE_COOKIE, state),
+        (OAUTH_VERIFIER_COOKIE, verifier),
+        (OAUTH_RETURN_COOKIE, return_to),
+    ):
+        response.set_cookie(
+            key=name,
+            value=value,
+            max_age=OAUTH_COOKIE_MAX_AGE,
+            path="/",
+            httponly=True,
+            secure=secure,
+            samesite="lax",
+        )
+
+
+def _clear_oauth_cookies(response: Response, *, secure: bool) -> None:
+    for name in (OAUTH_STATE_COOKIE, OAUTH_VERIFIER_COOKIE, OAUTH_RETURN_COOKIE):
+        response.set_cookie(
+            key=name,
+            value="",
+            max_age=0,
+            path="/",
+            httponly=True,
+            secure=secure,
+            samesite="lax",
+        )
+
+
+def _set_session_cookies(response: Response, tokens: dict[str, Any], *, secure: bool) -> None:
+    expires_in = max(int(tokens.get("expires_in") or 3600), 60)
+    access_token = str(tokens.get("access_token") or "")
+    refresh_token = str(tokens.get("refresh_token") or "")
+    if access_token:
+        response.set_cookie(
+            key=ACCESS_COOKIE,
+            value=access_token,
+            max_age=expires_in,
+            path="/",
+            httponly=True,
+            secure=secure,
+            samesite="lax",
+        )
+    if refresh_token:
+        response.set_cookie(
+            key=REFRESH_COOKIE,
+            value=refresh_token,
+            max_age=REFRESH_COOKIE_MAX_AGE,
+            path="/",
+            httponly=True,
+            secure=secure,
+            samesite="lax",
+        )
+
+
+def _clear_session_cookies(response: Response, *, secure: bool) -> None:
+    for name in (ACCESS_COOKIE, REFRESH_COOKIE):
+        response.set_cookie(
+            key=name,
+            value="",
+            max_age=0,
+            path="/",
+            httponly=True,
+            secure=secure,
+            samesite="lax",
+        )
+
+
+def _read_access_token(request: Request) -> str:
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if auth_header:
+        parts = auth_header.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+            return parts[1].strip()
+    return (request.cookies.get(ACCESS_COOKIE) or "").strip()
+
+
+def _format_user(account: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not account or not isinstance(account, dict):
+        return None
+    user_id = str(account.get("id") or "")
+    if not user_id:
+        return None
+    return {
+        "user_id": user_id,
+        "display_name": str(account.get("name") or f"用户{user_id[:8]}"),
+        "email": account.get("email"),
+        "subject_id": account.get("subject_id"),
+    }
+
+
+def _session_response_payload(
+    cfg: SingSeqPlatformConfig,
+    account: dict[str, Any] | None,
+    balance: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    user = _format_user(account)
+    subject_id = str(user.get("subject_id") or "") if user else None
+    return {
+        "authenticated": bool(user),
+        "user": user,
+        "balance": balance if balance is not None else [],
+        "product_code": cfg.product_code,
+        "plans_url": plans_url(cfg.base_url, cfg.product_code, subject_id=subject_id or None),
+    }
+
+
+def _resolve_authenticated_user(request: Request) -> dict[str, Any] | None:
+    access_token = _read_access_token(request)
+    if not access_token:
+        return None
+    try:
+        cfg = resolve_platform_config(_request_origin(request))
+        account = fetch_account_me(base_url=cfg.base_url, access_token=access_token, timeout=6.0)
+        return _format_user(account)
+    except (PlatformAPIError, PlatformContractError):
+        return None
+
+
+def _tender_dedupe_key(item: dict[str, Any]) -> tuple[str, str, str]:
+    src = str(item.get("source") or "").strip().lower()
+    norm_title = " ".join(str(item.get("title") or "").split()).lower()
+    pub = str(item.get("publish_date") or "").strip()
+    return (src, norm_title, pub)
+
+
+def _merge_dedupe_tenders(items_by_precedence: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate by both id and normalized (source, title, publish_date).
+
+    Later items in items_by_precedence overwrite earlier ones (e.g. live > cached > fallback).
+    """
+    by_id: dict[str, dict[str, Any]] = {}
+    id_by_sig: dict[tuple[str, str, str], str] = {}
+    for item in items_by_precedence:
+        item_id = str(item.get("id") or "")
+        sig = _tender_dedupe_key(item)
+        if sig[1]:
+            existing_id = id_by_sig.get(sig)
+            if existing_id and existing_id != item_id:
+                by_id.pop(existing_id, None)
+            id_by_sig[sig] = item_id
+        by_id[item_id] = item
+    return list(by_id.values())
 
 
 def _get_engine() -> Engine:
@@ -238,7 +446,7 @@ def run_radar_search(
     until: str | None = None,
     mode: str = "auto",
     limit: int = 60,
-    timeout: float = 2.2,
+    timeout: float = 3.8,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     engine = _get_engine()
@@ -329,7 +537,9 @@ def run_radar_search(
                     for t in tenders:
                         live_items.append(_tender_to_dict(t, labels, origin="live"))
 
-                    if can_use_cache and live_items:
+                    failed_live_count = sum(1 for s in live_targets if s in warning_map)
+                    mostly_failed = bool(live_targets) and (failed_live_count * 2 > len(live_targets))
+                    if can_use_cache and live_items and not mostly_failed:
                         cache_record = {
                             "items": live_items,
                             "warnings": {k: v for k, v in warning_map.items() if k in live_targets},
@@ -377,32 +587,37 @@ def run_radar_search(
                 for t in curated:
                     fallback_items.append(_tender_to_dict(t, labels, origin="fallback"))
 
-        # Deduplicate preserving live > cached > fallback precedence
-        merged: dict[str, dict[str, Any]] = {}
-        for item in fallback_items:
-            if _matches_filters(
-                item,
-                region=region,
-                min_amount=min_amount,
-                since=since,
-                until=until,
-                exclude=exclude,
-            ):
-                merged[item["id"]] = item
-        for item in live_items:
-            if _matches_filters(
-                item,
-                region=region,
-                min_amount=min_amount,
-                since=since,
-                until=until,
-                exclude=exclude,
-            ):
-                merged[item["id"]] = item
+        # Deduplicate preserving live > cached > fallback precedence (by id and (source, title, publish_date))
+        candidates_without_amount = _merge_dedupe_tenders(
+            [
+                item
+                for item in (fallback_items + live_items)
+                if _matches_filters(
+                    item,
+                    region=region,
+                    min_amount=None,
+                    since=since,
+                    until=until,
+                    exclude=exclude,
+                )
+            ]
+        )
+        min_amount_excluded_unannounced = 0
+        if min_amount and float(min_amount) > 0:
+            min_amount_excluded_unannounced = sum(
+                1 for item in candidates_without_amount if not item.get("amount")
+            )
+            filtered_candidates = [
+                item
+                for item in candidates_without_amount
+                if float(item.get("amount") or 0) >= float(min_amount)
+            ]
+        else:
+            filtered_candidates = candidates_without_amount
 
         today_iso = date.today().isoformat()
         ordered = sorted(
-            merged.values(),
+            filtered_candidates,
             key=lambda entry: (
                 0 if str(entry.get("publish_date") or "") > today_iso else 1,
                 entry.get("publish_date") or "",
@@ -495,6 +710,7 @@ def run_radar_search(
                 "online_sources_count": online_sources_count,
                 "total_sources_count": total_sources_count,
                 "cache_hit": cache_hit,
+                "min_amount_excluded_unannounced": min_amount_excluded_unannounced,
                 "live_sources": [s["id"] for s in sources_status if s["status"] == "live"],
                 "online_sources": [s["id"] for s in sources_status if s["online"]],
                 "unreachable_sources": [s["id"] for s in sources_status if not s["online"]],
@@ -506,6 +722,7 @@ def run_radar_search(
                     total_sources_count=total_sources_count,
                     cache_hit=cache_hit,
                     sources_status=sources_status,
+                    min_amount_excluded_unannounced=min_amount_excluded_unannounced,
                 ),
             },
             "sources_status": sources_status,
@@ -523,13 +740,22 @@ def _build_banner(
     total_sources_count: int,
     cache_hit: bool,
     sources_status: list[dict[str, Any]],
+    min_amount_excluded_unannounced: int = 0,
 ) -> dict[str, str]:
     online_labels = [s["label"] for s in sources_status if s["online"]]
+    amount_hint = (
+        f" 已因最低预算筛选过滤 {min_amount_excluded_unannounced} 条预算「未公布」的标讯；如需查看未披露预算项目，请将最低预算调回「不限金额」。"
+        if min_amount_excluded_unannounced > 0
+        else ""
+    )
     if effective_mode == "fallback":
         return {
             "level": "info",
             "title": f"本地快照数据 · 已检索 {total} 条公开招投标记录",
-            "detail": "当前展示离线公开数据，支持多维筛选、详情研判、监控规则匹配与文件导出。",
+            "detail": (
+                "当前展示离线公开数据，支持多维筛选、详情研判、监控规则匹配与文件导出。"
+                + amount_hint
+            ),
         }
     if live_total > 0:
         cache_note = " · 5 分钟智能缓存命中" if cache_hit else ""
@@ -539,19 +765,41 @@ def _build_banner(
             "detail": (
                 f"当前 {online_sources_count}/{total_sources_count} 个公开信源在线"
                 + (f"（含 {', '.join(online_labels[:4])}{' 等' if len(online_labels) > 4 else ''}）。" if online_labels else "。")
+                + amount_hint
             ),
         }
     if online_sources_count > 0:
         return {
             "level": "info",
             "title": f"{online_sources_count}/{total_sources_count} 个信源在线 · 当前筛选条件暂无新增标讯",
-            "detail": "可尝试放宽关键词、地区或时间窗口以扩大检索范围。",
+            "detail": (
+                "可尝试放宽关键词、地区或时间窗口以扩大检索范围。"
+                + amount_hint
+            ),
         }
     return {
         "level": "info",
         "title": f"已加载 {total} 条公开标讯记录",
-        "detail": "部分外部站点当前响应较慢，已展示本地可用公开数据，可稍后点击刷新重试。",
+        "detail": (
+            "部分外部站点当前响应较慢，已展示本地可用公开数据，可稍后点击刷新重试。"
+            + amount_hint
+        ),
     }
+
+
+def _cors_allowed_origins() -> list[str]:
+    defaults = [
+        "https://bidradar-eight.vercel.app",
+        "https://platform.singseq.com",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ]
+    extra = [
+        origin.strip().rstrip("/")
+        for origin in os.getenv("BIDRADAR_CORS_ORIGINS", "").split(",")
+        if origin.strip()
+    ]
+    return list(dict.fromkeys(defaults + extra))
 
 
 def create_app() -> FastAPI:
@@ -562,9 +810,10 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=_cors_allowed_origins(),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "DELETE", "HEAD", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization"],
     )
 
     if STATIC_DIR.exists():
@@ -591,6 +840,268 @@ def create_app() -> FastAPI:
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
+    # ---- SingSeq Platform OAuth2 BFF Routes (RFC 9700 S256 PKCE + RFC 8628 Device Flow) ----
+    @app.get("/api/auth/login", include_in_schema=False)
+    def api_auth_login(request: Request, return_to: str = Query("/")) -> Response:
+        safe_return = sanitize_return_to(return_to)
+        secure = _is_secure_cookie(request)
+        try:
+            cfg = resolve_platform_config(_request_origin(request))
+            pkce = create_pkce_pair()
+            state = random_oauth_state()
+            authorize_location = build_authorize_url(
+                base_url=cfg.base_url,
+                client_id=cfg.client_id,
+                redirect_uri=cfg.redirect_uri,
+                scopes=cfg.scopes,
+                state=state,
+                code_challenge=pkce.challenge,
+            )
+            response = RedirectResponse(url=authorize_location, status_code=302)
+            _apply_no_store(response)
+            _clear_session_cookies(response, secure=secure)
+            _set_oauth_cookies(
+                response,
+                state=state,
+                verifier=pkce.verifier,
+                return_to=safe_return,
+                secure=secure,
+            )
+            return response
+        except (PlatformContractError, Exception) as exc:
+            sep = "&" if "?" in safe_return else "?"
+            target = f"{safe_return}{sep}{urlencode({'auth_error': str(exc)})}"
+            response = RedirectResponse(url=target, status_code=302)
+            _apply_no_store(response)
+            return response
+
+    @app.get("/auth/callback", include_in_schema=False)
+    def auth_callback(
+        request: Request,
+        code: str = Query(""),
+        state: str = Query(""),
+        error: str = Query(""),
+        error_description: str = Query(""),
+    ) -> Response:
+        secure = _is_secure_cookie(request)
+        return_to = sanitize_return_to(request.cookies.get(OAUTH_RETURN_COOKIE))
+        if error:
+            sep = "&" if "?" in return_to else "?"
+            err_msg = error_description.strip() or error.strip()
+            target = f"{return_to}{sep}{urlencode({'auth_error': err_msg})}"
+            response = RedirectResponse(url=target, status_code=302)
+            _apply_no_store(response)
+            _clear_oauth_cookies(response, secure=secure)
+            _clear_session_cookies(response, secure=secure)
+            return response
+
+        expected_state = (request.cookies.get(OAUTH_STATE_COOKIE) or "").strip()
+        verifier = (request.cookies.get(OAUTH_VERIFIER_COOKIE) or "").strip()
+        clean_code = code.strip()
+        clean_state = state.strip()
+        if not clean_code or not clean_state or not expected_state or not verifier:
+            response = JSONResponse(
+                status_code=400,
+                content={
+                    "detail": "登录回调缺少必要参数或授权请求已过期，请重新登录。",
+                    "reason_code": "identity_callback_incomplete",
+                },
+            )
+            _apply_no_store(response)
+            _clear_oauth_cookies(response, secure=secure)
+            return response
+
+        if clean_state != expected_state:
+            response = JSONResponse(
+                status_code=400,
+                content={
+                    "detail": "登录回调的 state 校验失败，请重新登录。",
+                    "reason_code": "identity_state_mismatch",
+                },
+            )
+            _apply_no_store(response)
+            _clear_oauth_cookies(response, secure=secure)
+            return response
+
+        try:
+            cfg = resolve_platform_config(_request_origin(request))
+            tokens = exchange_authorization_code(
+                base_url=cfg.base_url,
+                client_id=cfg.client_id,
+                code=clean_code,
+                redirect_uri=cfg.redirect_uri,
+                verifier=verifier,
+            )
+            access_token = str(tokens.get("access_token") or "")
+            if not access_token:
+                raise PlatformAPIError(502, "统一平台未返回有效的访问令牌。")
+            fetch_account_me(base_url=cfg.base_url, access_token=access_token)
+            response = RedirectResponse(url=return_to, status_code=302)
+            _apply_no_store(response)
+            _clear_oauth_cookies(response, secure=secure)
+            _clear_session_cookies(response, secure=secure)
+            _set_session_cookies(response, tokens, secure=secure)
+            return response
+        except PlatformAPIError as exc:
+            status_code = 502 if exc.status >= 500 else exc.status
+            response = JSONResponse(
+                status_code=status_code,
+                content={
+                    "detail": str(exc) or "登录失败，请重新登录。",
+                    "reason_code": "platform_oauth_exchange_failed",
+                },
+            )
+            _apply_no_store(response)
+            _clear_oauth_cookies(response, secure=secure)
+            _clear_session_cookies(response, secure=secure)
+            return response
+
+    @app.get("/api/auth/session")
+    def api_auth_session_get(request: Request) -> Response:
+        cfg = resolve_platform_config(_request_origin(request))
+        access_token = _read_access_token(request)
+        if not access_token:
+            return _apply_no_store(JSONResponse(content=_session_response_payload(cfg, None)))
+        try:
+            account = fetch_account_me(base_url=cfg.base_url, access_token=access_token)
+            try:
+                balance = fetch_usage_balance(
+                    base_url=cfg.base_url,
+                    access_token=access_token,
+                    product_code=cfg.product_code,
+                )
+            except PlatformAPIError:
+                balance = []
+            return _apply_no_store(
+                JSONResponse(content=_session_response_payload(cfg, account, balance=balance))
+            )
+        except PlatformAPIError as exc:
+            if exc.status == 401:
+                return _apply_no_store(JSONResponse(content=_session_response_payload(cfg, None)))
+            status_code = 503 if exc.status >= 500 else exc.status
+            return _apply_no_store(
+                JSONResponse(
+                    status_code=status_code,
+                    content={
+                        "detail": "统一账户服务暂时不可用。",
+                        "reason_code": "platform_account_unavailable",
+                    },
+                )
+            )
+
+    @app.post("/api/auth/session")
+    def api_auth_session_refresh(request: Request) -> Response:
+        secure = _is_secure_cookie(request)
+        cfg = resolve_platform_config(_request_origin(request))
+        refresh_token = (request.cookies.get(REFRESH_COOKIE) or "").strip()
+        if not refresh_token:
+            return _apply_no_store(
+                JSONResponse(
+                    status_code=401,
+                    content={
+                        "detail": "登录已过期，请重新登录。",
+                        "reason_code": "identity_refresh_missing",
+                    },
+                )
+            )
+        try:
+            tokens = refresh_oauth_token(
+                base_url=cfg.base_url,
+                client_id=cfg.client_id,
+                refresh_token=refresh_token,
+            )
+            if not tokens.get("refresh_token"):
+                tokens = {**tokens, "refresh_token": refresh_token}
+            access_token = str(tokens.get("access_token") or "")
+            account = fetch_account_me(base_url=cfg.base_url, access_token=access_token)
+            try:
+                balance = fetch_usage_balance(
+                    base_url=cfg.base_url,
+                    access_token=access_token,
+                    product_code=cfg.product_code,
+                )
+            except PlatformAPIError:
+                balance = []
+            response = JSONResponse(content=_session_response_payload(cfg, account, balance=balance))
+            _apply_no_store(response)
+            _set_session_cookies(response, tokens, secure=secure)
+            return response
+        except PlatformAPIError as exc:
+            is_auth_err = exc.status in (400, 401)
+            response = JSONResponse(
+                status_code=401 if is_auth_err else (503 if exc.status >= 500 else exc.status),
+                content={
+                    "detail": "登录已过期，请重新登录。" if is_auth_err else "统一账户会话暂时无法恢复。",
+                    "reason_code": "identity_refresh_rejected" if is_auth_err else "platform_refresh_unavailable",
+                },
+            )
+            _apply_no_store(response)
+            if is_auth_err:
+                _clear_session_cookies(response, secure=secure)
+            return response
+
+    @app.delete("/api/auth/session")
+    def api_auth_session_logout(request: Request) -> Response:
+        secure = _is_secure_cookie(request)
+        cfg = resolve_platform_config(_request_origin(request))
+        refresh_token = (request.cookies.get(REFRESH_COOKIE) or "").strip()
+        access_token = _read_access_token(request)
+        token_to_revoke = refresh_token or access_token
+        hint = "refresh_token" if refresh_token else "access_token"
+        if token_to_revoke:
+            revoke_oauth_token(
+                base_url=cfg.base_url,
+                client_id=cfg.client_id,
+                token=token_to_revoke,
+                token_type_hint=hint,
+            )
+        response = JSONResponse(content=_session_response_payload(cfg, None))
+        _apply_no_store(response)
+        _clear_session_cookies(response, secure=secure)
+        _clear_oauth_cookies(response, secure=secure)
+        return response
+
+    @app.post("/api/auth/device")
+    def api_auth_device(request: Request, payload: DeviceFlowRequest | None = None) -> Response:
+        cfg = resolve_platform_config(_request_origin(request))
+        body = payload or DeviceFlowRequest()
+        try:
+            if body.device_code and body.device_code.strip():
+                tokens = poll_device_token(
+                    base_url=cfg.base_url,
+                    client_id=cfg.client_id,
+                    device_code=body.device_code.strip(),
+                )
+                return _apply_no_store(
+                    JSONResponse(content={"product_code": cfg.product_code, **tokens})
+                )
+            device_data = initiate_device_authorization(
+                base_url=cfg.base_url,
+                client_id=cfg.client_id,
+                scopes=cfg.scopes,
+            )
+            return _apply_no_store(
+                JSONResponse(
+                    content={
+                        "product_code": cfg.product_code,
+                        "client_id": cfg.client_id,
+                        **device_data,
+                    }
+                )
+            )
+        except PlatformAPIError as exc:
+            status_code = 502 if exc.status >= 500 else exc.status
+            return _apply_no_store(
+                JSONResponse(
+                    status_code=status_code,
+                    content={
+                        "detail": str(exc),
+                        "payload": exc.payload,
+                        "reason_code": "platform_device_flow_error",
+                    },
+                )
+            )
+
     @app.api_route("/api/health", methods=["GET", "HEAD"])
     def health() -> dict[str, Any]:
         config = load_config()
@@ -610,13 +1121,6 @@ def create_app() -> FastAPI:
             "serverless": is_serverless(),
             "storage": {
                 "backend": storage_backend,
-                "sqlite_path": str(resolved_db),
-            },
-            "optional_env": {
-                "SAM_API_KEY": bool(os.getenv("SAM_API_KEY", "").strip()),
-                "SEARXNG_URL": bool(os.getenv("SEARXNG_URL", "").strip()),
-                "CRAWL4AI_URL": bool(os.getenv("CRAWL4AI_URL", "").strip()),
-                "BIDRADAR_DB": bool(os.getenv("BIDRADAR_DB", "").strip()),
             },
         }
 
@@ -688,8 +1192,9 @@ def create_app() -> FastAPI:
                     raise HTTPException(status_code=404, detail=f"未找到标讯: {tender_id}")
                 data = _tender_to_dict(curated, labels, origin="fallback")
 
-            if enrich and not data.get("content"):
+            if enrich and not data.get("content") and data.get("url"):
                 try:
+                    validate_detail_url(str(data["url"]), resolve_dns=False)
                     t = tender_from_row(
                         {
                             **data,
@@ -700,6 +1205,8 @@ def create_app() -> FastAPI:
                     if enriched.content:
                         engine.store.upsert([enriched])
                         data = _tender_to_dict(enriched, labels, origin=data.get("origin", "live"))
+                except URLValidationError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
                 except Exception:
                     pass
             return {"tender": data}
@@ -723,8 +1230,15 @@ def create_app() -> FastAPI:
                         tender_data = _tender_to_dict(curated, labels, origin="fallback")
             if not tender_data:
                 raise HTTPException(status_code=404, detail="未找到标讯详情")
-            if payload.enrich and not tender_data.get("content") and tender_data.get("url"):
+            raw_url = str(tender_data.get("url") or "").strip()
+            if payload.tender and raw_url:
                 try:
+                    validate_detail_url(raw_url, resolve_dns=False)
+                except URLValidationError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if payload.enrich and not tender_data.get("content") and raw_url:
+                try:
+                    validate_detail_url(raw_url, resolve_dns=True)
                     t = tender_from_row(
                         {
                             **tender_data,
@@ -737,6 +1251,8 @@ def create_app() -> FastAPI:
                         tender_data = _tender_to_dict(
                             enriched, labels, origin=str(tender_data.get("origin") or "live")
                         )
+                except URLValidationError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
                 except Exception:
                     pass
             return {"tender": tender_data}
@@ -807,15 +1323,30 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/api/watches")
-    def api_list_watches() -> dict[str, Any]:
+    def api_list_watches(request: Request) -> dict[str, Any]:
+        owner_id: str | None = None
+        if is_serverless():
+            user = _resolve_authenticated_user(request)
+            if not user:
+                return {"watches": [], "storage": "browser_local", "authenticated": False}
+            owner_id = str(user["user_id"])
         engine = _get_engine()
         try:
-            return {"watches": engine.store.list_watches()}
+            return {"watches": engine.store.list_watches(owner_id=owner_id)}
         finally:
             engine.close()
 
     @app.post("/api/watches")
-    def api_add_watch(rule: WatchRuleIn) -> dict[str, Any]:
+    def api_add_watch(request: Request, rule: WatchRuleIn) -> dict[str, Any]:
+        owner_id: str | None = None
+        if is_serverless():
+            user = _resolve_authenticated_user(request)
+            if not user:
+                raise HTTPException(
+                    status_code=401,
+                    detail="云端监控规则同步需要登录奇点序列统一账号；未登录状态下规则仅保存在当前浏览器本地。",
+                )
+            owner_id = str(user["user_id"])
         engine = _get_engine()
         try:
             watch_id = engine.store.add_watch(
@@ -825,62 +1356,152 @@ def create_app() -> FastAPI:
                 sources=rule.sources,
                 exclude=rule.exclude,
                 min_amount=rule.min_amount,
+                owner_id=owner_id,
             )
             return {"id": watch_id, "watch": rule.model_dump()}
         finally:
             engine.close()
 
     @app.delete("/api/watches/{name}")
-    def api_delete_watch(name: str) -> dict[str, Any]:
+    def api_delete_watch(request: Request, name: str) -> dict[str, Any]:
+        owner_id: str | None = None
+        if is_serverless():
+            user = _resolve_authenticated_user(request)
+            if not user:
+                raise HTTPException(
+                    status_code=401,
+                    detail="云端监控规则同步需要登录奇点序列统一账号；未登录状态下规则仅保存在当前浏览器本地。",
+                )
+            owner_id = str(user["user_id"])
         engine = _get_engine()
         try:
-            removed = engine.store.remove_watch(name)
+            removed = engine.store.remove_watch(name, owner_id=owner_id)
             return {"removed": removed, "name": name}
         finally:
             engine.close()
 
     @app.post("/api/watches/run")
-    def api_run_watches(req: WatchRunRequest | None = None) -> dict[str, Any]:
+    def api_run_watches(request: Request, req: WatchRunRequest | None = None) -> dict[str, Any]:
         payload = req or WatchRunRequest()
-        engine = _get_engine()
-        try:
-            if payload.watches is not None:
-                watches = [w.model_dump() for w in payload.watches if w.enabled]
-            else:
-                watches = engine.store.list_watches()
-        finally:
-            engine.close()
+        if payload.watches is not None:
+            watches = [w.model_dump() for w in payload.watches if w.enabled]
+        else:
+            owner_id: str | None = None
+            if is_serverless():
+                user = _resolve_authenticated_user(request)
+                if not user:
+                    return {"runs": []}
+                owner_id = str(user["user_id"])
+            engine = _get_engine()
+            try:
+                watches = engine.store.list_watches(owner_id=owner_id)
+            finally:
+                engine.close()
 
         results: list[dict[str, Any]] = []
         for watch in watches:
-            keywords = watch.get("keywords") or []
-            kw_str = " ".join(k for k in keywords if k)
-            sources = watch.get("sources") or None
-            search_res = run_radar_search(
-                keyword=kw_str,
-                days=payload.days,
-                sources=sources,
-                min_amount=watch.get("min_amount") or None,
-                mode=payload.mode,
-                limit=50,
+            keywords = list(
+                dict.fromkeys(
+                    str(k).strip() for k in (watch.get("keywords") or []) if str(k).strip()
+                )
             )
+            sources = watch.get("sources") or None
+            min_amt = watch.get("min_amount") or None
+
+            # True OR semantics: execute bounded parallel per-keyword searches and union matches
+            search_terms = keywords[:6] if keywords else [""]
+            if len(keywords) > 6:
+                search_terms.append("")
+
+            sub_results: list[dict[str, Any]] = []
+            if len(search_terms) == 1:
+                sub_results.append(
+                    run_radar_search(
+                        keyword=search_terms[0],
+                        days=payload.days,
+                        sources=sources,
+                        min_amount=min_amt,
+                        mode=payload.mode,
+                        limit=50,
+                        timeout=3.5,
+                    )
+                )
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, len(search_terms))) as pool:
+                    futures = [
+                        pool.submit(
+                            run_radar_search,
+                            keyword=term,
+                            days=payload.days,
+                            sources=sources,
+                            min_amount=min_amt,
+                            mode=payload.mode,
+                            limit=40,
+                            timeout=3.5,
+                        )
+                        for term in search_terms
+                    ]
+                    for fut in as_completed(futures):
+                        try:
+                            sub_results.append(fut.result())
+                        except Exception:
+                            pass
+
+            # Collect candidates with fallback < cached < live precedence so live always wins dedupe
+            fallback_pool: list[dict[str, Any]] = []
+            cached_pool: list[dict[str, Any]] = []
+            live_pool: list[dict[str, Any]] = []
+            last_summary: dict[str, Any] = {}
+            for sub in sub_results:
+                last_summary = sub.get("summary") or last_summary
+                for item in sub.get("tenders") or []:
+                    origin = item.get("origin")
+                    if origin == "live":
+                        live_pool.append(item)
+                    elif origin == "cached":
+                        cached_pool.append(item)
+                    else:
+                        fallback_pool.append(item)
+
+            merged_items = _merge_dedupe_tenders(fallback_pool + cached_pool + live_pool)
             regions = watch.get("regions") or []
             exclude = watch.get("exclude") or []
-            matched_tenders = []
-            for item in search_res["tenders"]:
-                text = f"{item.get('title') or ''} {item.get('region') or ''} {item.get('summary') or ''}"
-                if exclude and contains_any(str(item.get("title") or ""), exclude):
+            matched_tenders: list[dict[str, Any]] = []
+            for item in merged_items:
+                title = str(item.get("title") or "")
+                text = " ".join(
+                    [
+                        title,
+                        str(item.get("region") or ""),
+                        str(item.get("buyer") or ""),
+                        str(item.get("summary") or ""),
+                        str(item.get("category") or ""),
+                    ]
+                )
+                if exclude and contains_any(title, exclude):
                     continue
                 if regions and not contains_any(text, regions):
                     continue
+                if min_amt and float(item.get("amount") or 0) < float(min_amt):
+                    continue
+                if keywords and not contains_any(text, keywords):
+                    continue
                 matched_tenders.append(item)
+
+            matched_tenders.sort(
+                key=lambda entry: (
+                    entry.get("publish_date") or "",
+                    1 if entry.get("origin") == "live" else 0,
+                ),
+                reverse=True,
+            )
             results.append(
                 {
                     "watch": watch.get("name"),
                     "keywords": keywords,
                     "matched": len(matched_tenders),
                     "tenders": matched_tenders[:25],
-                    "summary": search_res["summary"],
+                    "summary": last_summary,
                 }
             )
         return {"runs": results}
@@ -890,6 +1511,8 @@ def create_app() -> FastAPI:
         engine = _get_engine()
         try:
             stats = engine.store.stats()
+            if is_serverless():
+                stats.pop("db", None)
             curated = search_curated(keyword="", days=365, limit=500)
             stats["curated_count"] = len(curated)
             stats["serverless"] = is_serverless()

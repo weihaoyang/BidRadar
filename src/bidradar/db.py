@@ -55,6 +55,19 @@ CREATE TABLE IF NOT EXISTS alerts (
     UNIQUE(watch_id, tender_id)
 );
 
+CREATE TABLE IF NOT EXISTS user_watches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    keywords TEXT NOT NULL,
+    regions TEXT DEFAULT '[]',
+    sources TEXT DEFAULT '[]',
+    exclude TEXT DEFAULT '[]',
+    min_amount REAL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(owner_id, name)
+);
+
 CREATE TABLE IF NOT EXISTS query_cache (
     cache_key TEXT PRIMARY KEY,
     payload TEXT NOT NULL,
@@ -263,31 +276,58 @@ class Store:
         sources: list[str] | None = None,
         exclude: list[str] | None = None,
         min_amount: float = 0,
+        owner_id: str | None = None,
     ) -> int:
         from datetime import datetime, timezone
 
         with self._lock:
-            cursor = self.conn.execute(
-                """INSERT INTO watches (name, keywords, regions, sources, exclude, min_amount, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(name) DO UPDATE SET keywords=excluded.keywords,
-                regions=excluded.regions, sources=excluded.sources,
-                exclude=excluded.exclude, min_amount=excluded.min_amount""",
-                (
-                    name,
-                    json.dumps(keywords, ensure_ascii=False),
-                    json.dumps(regions or [], ensure_ascii=False),
-                    json.dumps(sources or [], ensure_ascii=False),
-                    json.dumps(exclude or [], ensure_ascii=False),
-                    min_amount,
-                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                ),
-            )
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            if owner_id:
+                cursor = self.conn.execute(
+                    """INSERT INTO user_watches (owner_id, name, keywords, regions, sources, exclude, min_amount, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(owner_id, name) DO UPDATE SET keywords=excluded.keywords,
+                    regions=excluded.regions, sources=excluded.sources,
+                    exclude=excluded.exclude, min_amount=excluded.min_amount""",
+                    (
+                        owner_id,
+                        name,
+                        json.dumps(keywords, ensure_ascii=False),
+                        json.dumps(regions or [], ensure_ascii=False),
+                        json.dumps(sources or [], ensure_ascii=False),
+                        json.dumps(exclude or [], ensure_ascii=False),
+                        min_amount,
+                        now_iso,
+                    ),
+                )
+            else:
+                cursor = self.conn.execute(
+                    """INSERT INTO watches (name, keywords, regions, sources, exclude, min_amount, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(name) DO UPDATE SET keywords=excluded.keywords,
+                    regions=excluded.regions, sources=excluded.sources,
+                    exclude=excluded.exclude, min_amount=excluded.min_amount""",
+                    (
+                        name,
+                        json.dumps(keywords, ensure_ascii=False),
+                        json.dumps(regions or [], ensure_ascii=False),
+                        json.dumps(sources or [], ensure_ascii=False),
+                        json.dumps(exclude or [], ensure_ascii=False),
+                        min_amount,
+                        now_iso,
+                    ),
+                )
             self.conn.commit()
             return int(cursor.lastrowid or 0)
 
-    def list_watches(self) -> list[dict]:
-        rows = self.conn.execute("SELECT * FROM watches ORDER BY id").fetchall()
+    def list_watches(self, owner_id: str | None = None) -> list[dict]:
+        if owner_id:
+            rows = self.conn.execute(
+                "SELECT * FROM user_watches WHERE owner_id = ? ORDER BY id",
+                (owner_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute("SELECT * FROM watches ORDER BY id").fetchall()
         result = []
         for row in rows:
             item = dict(row)
@@ -299,9 +339,15 @@ class Store:
             result.append(item)
         return result
 
-    def remove_watch(self, name: str) -> bool:
+    def remove_watch(self, name: str, owner_id: str | None = None) -> bool:
         with self._lock:
-            cursor = self.conn.execute("DELETE FROM watches WHERE name = ?", (name,))
+            if owner_id:
+                cursor = self.conn.execute(
+                    "DELETE FROM user_watches WHERE owner_id = ? AND name = ?",
+                    (owner_id, name),
+                )
+            else:
+                cursor = self.conn.execute("DELETE FROM watches WHERE name = ?", (name,))
             self.conn.commit()
             return cursor.rowcount > 0
 

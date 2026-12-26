@@ -144,6 +144,41 @@ a {
   background: rgba(255, 255, 255, 0.18);
 }
 
+.auth-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.btn-auth-login {
+  background: var(--accent);
+  border-color: rgba(147, 197, 253, 0.45);
+  color: #ffffff;
+}
+
+.btn-auth-login:hover {
+  background: var(--accent-hover);
+}
+
+.auth-user-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 36px;
+  padding: 0.3rem 0.72rem;
+  border-radius: 999px;
+  background: rgba(15, 76, 129, 0.48);
+  border: 1px solid rgba(147, 197, 253, 0.38);
+  color: #f8fafc;
+  font-size: 0.8rem;
+  font-weight: 600;
+  max-width: 18ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .dot {
   width: 8px;
   height: 8px;
@@ -719,8 +754,25 @@ tbody tr:hover {
 
 .actions-cell {
   white-space: nowrap;
-  display: flex;
+  vertical-align: top;
+}
+
+.actions-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 0.35rem;
+}
+
+.saved-status-select {
+  font: inherit;
+  font-size: 0.78rem;
+  min-height: 32px;
+  padding: 0.2rem 0.5rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
 }
 
 .empty-cell {
@@ -869,6 +921,8 @@ dialog {
 dialog.detail-drawer {
   margin: 0 0 0 auto;
   width: min(600px, 100vw);
+  max-width: none;
+  max-inline-size: 100vw;
   height: 100dvh;
   max-height: 100dvh;
   border-radius: var(--radius) 0 0 var(--radius);
@@ -932,15 +986,30 @@ dialog::backdrop {
   border-block-end: 1px solid var(--border);
 }
 
+.dialog-header form {
+  flex-shrink: 0;
+}
+
 .dialog-header-main {
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .dialog-badges {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 0.4rem;
   margin-bottom: 0.35rem;
+  min-width: 0;
+}
+
+.pill-id {
+  max-width: 18ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: inline-block;
+  vertical-align: middle;
 }
 
 .dialog-title {
@@ -993,6 +1062,17 @@ dialog::backdrop {
   display: flex;
   flex-wrap: wrap;
   gap: 0.4rem;
+}
+
+.detail-loading {
+  margin: 0 0 0.55rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid #bfdbfe;
+  color: var(--accent);
+  font-size: 0.82rem;
+  font-weight: 600;
 }
 
 .detail-content {
@@ -1120,18 +1200,25 @@ dialog::backdrop {
     grid-template-columns: 1fr;
   }
 
-  .btn,
-  .chip,
-  .source-pill {
-    min-height: 40px;
+  .desktop-only {
+    display: none;
   }
 
-  .btn-sm {
-    min-height: 36px;
+  .btn,
+  .btn-sm,
+  .btn-topbar,
+  .chip,
+  .source-pill,
+  .tender-title-btn,
+  .link-btn,
+  .saved-status-select {
+    min-height: 44px;
   }
 
   dialog.detail-drawer {
     width: 100vw;
+    max-width: none;
+    max-inline-size: 100vw;
     border-radius: 0;
   }
 

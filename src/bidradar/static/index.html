@@ -29,7 +29,7 @@
         </div>
       </div>
       <div class="topbar-actions">
-        <a class="btn btn-topbar" href="https://dbwvoelrt1mogsqg.public.blob.vercel-storage.com/releases/BidRadar-v1.0.0-win64.exe" download title="下载 BidRadar Windows 独立客户端 BidRadar-v1.0.0-win64.exe (16.7 MB)">
+        <a class="btn btn-topbar desktop-only" href="https://dbwvoelrt1mogsqg.public.blob.vercel-storage.com/releases/BidRadar-v1.0.0-win64.exe" download title="下载 BidRadar Windows 独立客户端 BidRadar-v1.0.0-win64.exe (16.7 MB)">
           <span>Windows 客户端 (.exe) ↓</span>
         </a>
         <a class="btn btn-topbar" href="https://github.com/weihaoyang/BidRadar" target="_blank" rel="noreferrer" title="查看 BidRadar 开源仓库与 Python CLI / MCP Server">
@@ -46,6 +46,11 @@
           </svg>
           <span>刷新标讯</span>
         </button>
+        <div id="auth-slot" class="auth-slot" aria-live="polite">
+          <a class="btn btn-topbar btn-auth-login" id="auth-login-btn" href="/api/auth/login?return_to=%2F">
+            <span>奇点序列统一账号</span>
+          </a>
+        </div>
       </div>
     </div>
   </header>
@@ -306,6 +311,7 @@
         </div>
         <div class="detail-section">
           <h3>公告正文 / 摘要</h3>
+          <div id="detail-loading" class="detail-loading" role="status" aria-live="polite" hidden>正在从原公告平台抓取正文详情…</div>
           <pre class="detail-content" id="detail-content"></pre>
         </div>
         <div class="detail-section" id="detail-attachments-wrap" hidden>
@@ -345,7 +351,7 @@
         </div>
         <div class="field">
           <label for="w-sources">限定信源（逗号分隔，留空为全部启用信源）</label>
-          <input id="w-sources" name="sources" placeholder="例如：ted, worldbank, cebpub, ggzy, gd">
+          <input id="w-sources" name="sources" placeholder="例如：ted, worldbank, ggzy, gd, js, zj">
         </div>
         <div class="field">
           <label for="w-exclude">排除词（逗号分隔）</label>
