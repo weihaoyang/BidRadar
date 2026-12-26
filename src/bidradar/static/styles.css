@@ -783,6 +783,10 @@ tbody tr:hover {
   font-size: 0.77rem;
   color: var(--ink-secondary);
   line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .row-watch-tags {
