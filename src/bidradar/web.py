@@ -24,6 +24,7 @@ from .textutil import contains_any
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _SEARCH_CACHE_TTL = 300.0
+_MAX_SEARCH_CACHE_ENTRIES = 64
 _CACHE_LOCK = threading.Lock()
 _SEARCH_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 _ORIG_ENGINE_SEARCH = Engine.search
@@ -334,6 +335,9 @@ def run_radar_search(
                             "warnings": {k: v for k, v in warning_map.items() if k in live_targets},
                         }
                         with _CACHE_LOCK:
+                            if len(_SEARCH_CACHE) >= _MAX_SEARCH_CACHE_ENTRIES and cache_tuple not in _SEARCH_CACHE:
+                                oldest_key = min(_SEARCH_CACHE, key=lambda k: _SEARCH_CACHE[k][0])
+                                _SEARCH_CACHE.pop(oldest_key, None)
                             _SEARCH_CACHE[cache_tuple] = (time.monotonic(), cache_record)
                         try:
                             engine.store.set_cached_query(cache_key_str, cache_record)

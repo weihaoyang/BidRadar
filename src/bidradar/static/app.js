@@ -107,7 +107,8 @@
     return state.watches.filter((w) => {
       if (!w.enabled) return false;
       const exclude = w.exclude || [];
-      if (exclude.some((ex) => ex && title.includes(ex))) return false;
+      const titleLower = title.toLowerCase();
+      if (exclude.some((ex) => ex && titleLower.includes(String(ex).toLowerCase()))) return false;
       if (w.sources && w.sources.length && !w.sources.includes(item.source)) return false;
       if (w.regions && w.regions.length) {
         const regText = `${item.region || ""} ${item.buyer || ""} ${title}`.toLowerCase();
@@ -770,11 +771,89 @@
     });
 
     document.getElementById("clear-saved-btn").addEventListener("click", () => {
+      if (!state.saved.length) {
+        showToast("当前没有已收藏标讯");
+        return;
+      }
+      if (!window.confirm(`确定清空全部 ${state.saved.length} 条已收藏标讯吗？建议先导出备份。`)) return;
       state.saved = [];
       saveStorage(SAVED_KEY, state.saved);
       updateCounts();
       renderSavedTable();
       renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
+      showToast("已清空收藏列表");
+    });
+
+    document.getElementById("backup-workspace-btn")?.addEventListener("click", () => {
+      const payload = {
+        schema: "bidradar-workspace-v1",
+        exported_at: new Date().toISOString(),
+        watches: state.watches,
+        saved: state.saved,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `bidradar_workspace_${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast(`已导出 ${state.watches.length} 条规则与 ${state.saved.length} 条收藏备份`);
+    });
+
+    const restoreInput = document.getElementById("restore-workspace-input");
+    document.getElementById("restore-workspace-btn")?.addEventListener("click", () => restoreInput?.click());
+    restoreInput?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        if (!parsed || typeof parsed !== "object") throw new Error("无效 JSON 对象");
+        let addedWatches = 0;
+        let addedSaved = 0;
+        if (Array.isArray(parsed.watches)) {
+          for (const w of parsed.watches) {
+            if (!w || typeof w.name !== "string" || !w.name.trim()) continue;
+            if (!state.watches.some((x) => x.name === w.name)) {
+              state.watches.push(w);
+              addedWatches += 1;
+            }
+          }
+          saveStorage(WATCHES_KEY, state.watches);
+        }
+        if (Array.isArray(parsed.saved)) {
+          for (const s of parsed.saved) {
+            if (!s || !s.id || !s.title) continue;
+            if (!state.saved.some((x) => x.id === s.id)) {
+              state.saved.push(s);
+              addedSaved += 1;
+            }
+          }
+          saveStorage(SAVED_KEY, state.saved);
+        }
+        updateCounts();
+        renderWatches();
+        renderSavedTable();
+        renderTenderRows(document.getElementById("tenders-tbody"), state.tenders, false);
+        showToast(`备份导入完成：新增 ${addedWatches} 条规则、${addedSaved} 条收藏`);
+      } catch (err) {
+        showToast(`备份导入失败：${err.message || "格式不正确"}`);
+      }
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const tag = (e.target && e.target.tagName) || "";
+        if (!/^(INPUT|TEXTAREA|SELECT)$/.test(tag)) {
+          e.preventDefault();
+          const input = document.getElementById("kw-input");
+          input?.focus();
+          input?.select();
+        }
+      }
     });
 
     document.getElementById("detail-save-btn").addEventListener("click", () => {

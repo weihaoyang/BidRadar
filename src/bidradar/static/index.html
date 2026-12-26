@@ -223,6 +223,9 @@
             <p class="muted-text">设置关键词、地区、信源与最低预算规则。命中标讯会在主列表中自动高亮提示，也可一键跨源实时扫描。</p>
           </div>
           <div class="panel-actions">
+            <button type="button" class="btn btn-outline" id="backup-workspace-btn">备份规则与收藏</button>
+            <button type="button" class="btn btn-outline" id="restore-workspace-btn">导入备份</button>
+            <input type="file" id="restore-workspace-input" accept="application/json,.json" hidden>
             <button type="button" class="btn btn-outline" id="new-watch-btn">+ 新建监控规则</button>
             <button type="button" class="btn btn-primary" id="run-watches-btn">立即扫描命中</button>
           </div>
