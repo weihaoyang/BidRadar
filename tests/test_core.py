@@ -316,3 +316,38 @@ def test_engine_fast_timeout_does_not_close_active_source_client(tmp_path):
         release.set()
         engine.close()
         store.close()
+
+
+def test_export_neutralizes_spreadsheet_formula_injection():
+    """Value: protects=CSV and XLSX exports neutralize DDE/formula cells while keeping JSON lossless."""
+    rows = [
+        {
+            "id": "ted:formula-1",
+            "source": "ted",
+            "title": '=HYPERLINK("https://evil.example","Click")',
+            "buyer": "+cmd|' /C calc'!A0",
+            "region": "@SUM(1+1)",
+            "summary": " -123.45",
+            "amount": "-500.25",
+            "content": "  =1+1",
+        }
+    ]
+    csv_bytes, _, _ = export_bytes(rows, "csv")
+    parsed_csv = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8-sig"))))[0]
+    assert parsed_csv["title"].startswith("'=")
+    assert parsed_csv["buyer"].startswith("'+")
+    assert parsed_csv["region"].startswith("'@")
+    assert parsed_csv["content"].startswith("'  =")
+    assert parsed_csv["summary"] == " -123.45"
+    assert parsed_csv["amount"] == "-500.25"
+
+    xlsx_bytes, _, _ = export_bytes(rows, "xlsx")
+    wb = load_workbook(io.BytesIO(xlsx_bytes))
+    ws = wb["tenders"]
+    headers = list(ws.iter_rows(values_only=True))[0]
+    vals = dict(zip(headers, list(ws.iter_rows(values_only=True))[1]))
+    assert vals["title"].startswith("'=")
+    assert vals["buyer"].startswith("'+")
+
+    json_bytes, _, _ = export_bytes(rows, "json")
+    assert json.loads(json_bytes.decode("utf-8"))[0]["title"].startswith("=HYPERLINK")

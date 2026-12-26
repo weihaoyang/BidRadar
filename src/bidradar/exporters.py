@@ -3,7 +3,23 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from typing import Any, Iterable
+
+_NUMERIC_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def sanitize_spreadsheet_cell(value: Any) -> Any:
+    """Neutralize CSV/Excel formula injection (DDE) while preserving plain numbers."""
+    if not isinstance(value, str) or not value:
+        return value
+    stripped = value.lstrip(" ")
+    if not stripped:
+        return value
+    if stripped[0] in _FORMULA_PREFIXES and not _NUMERIC_RE.match(stripped):
+        return f"'{value}"
+    return value
 
 EXPORT_FIELDS = [
     "id",
@@ -59,7 +75,8 @@ def export_bytes(rows: Iterable[dict[str, Any]], fmt: str = "csv") -> tuple[byte
         writer = csv.DictWriter(buf, fieldnames=EXPORT_FIELDS, extrasaction="ignore")
         writer.writeheader()
         for row in row_list:
-            writer.writerow(normalize_export_row(row))
+            flat = normalize_export_row(row)
+            writer.writerow({k: sanitize_spreadsheet_cell(v) for k, v in flat.items()})
         return buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", "csv"
 
     if normalized_fmt in ("xlsx", "excel"):
@@ -72,7 +89,7 @@ def export_bytes(rows: Iterable[dict[str, Any]], fmt: str = "csv") -> tuple[byte
         sheet.append(EXPORT_FIELDS)
         for row in row_list:
             flat = normalize_export_row(row)
-            sheet.append([flat.get(field) for field in EXPORT_FIELDS])
+            sheet.append([sanitize_spreadsheet_cell(flat.get(field)) for field in EXPORT_FIELDS])
         out = io.BytesIO()
         wb.save(out)
         return (

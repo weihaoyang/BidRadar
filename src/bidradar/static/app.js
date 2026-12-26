@@ -65,16 +65,17 @@
     try {
       localStorage.setItem(key, JSON.stringify(value));
     } catch {
-      // Ignore storage quota errors
+      showToast("本地存储空间不足，请先导出备份并清理部分旧收藏");
     }
   }
 
   function showToast(message) {
     const el = document.getElementById("toast");
-    el.textContent = message;
+    if (!el) return;
+    const text = String(message || "");
+    el.textContent = text;
     el.hidden = false;
-    const words = String(message || "").trim().split(/\s+/).filter(Boolean).length;
-    const dwellMs = Math.max(4000, words * 400 + 2000);
+    const dwellMs = Math.max(4200, Math.min(9000, text.length * 160 + 2200));
     clearTimeout(showToast._timer);
     showToast._timer = setTimeout(() => {
       el.hidden = true;
@@ -799,7 +800,7 @@
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       showToast(`已导出 ${state.watches.length} 条规则与 ${state.saved.length} 条收藏备份`);
     });
 
@@ -809,6 +810,10 @@
       const file = e.target.files?.[0];
       e.target.value = "";
       if (!file) return;
+      if (file.size > 5 * 1024 * 1024) {
+        showToast("备份文件过大（上限 5 MB），请检查文件是否正确");
+        return;
+      }
       try {
         const parsed = JSON.parse(await file.text());
         if (!parsed || typeof parsed !== "object") throw new Error("无效 JSON 对象");
@@ -818,7 +823,15 @@
           for (const w of parsed.watches) {
             if (!w || typeof w.name !== "string" || !w.name.trim()) continue;
             if (!state.watches.some((x) => x.name === w.name)) {
-              state.watches.push(w);
+              state.watches.push({
+                name: w.name.trim(),
+                keywords: Array.isArray(w.keywords) ? w.keywords.map(String) : [],
+                regions: Array.isArray(w.regions) ? w.regions.map(String) : [],
+                sources: Array.isArray(w.sources) ? w.sources.map(String) : [],
+                exclude: Array.isArray(w.exclude) ? w.exclude.map(String) : [],
+                min_amount: Math.max(0, Number(w.min_amount) || 0),
+                enabled: w.enabled !== false,
+              });
               addedWatches += 1;
             }
           }
@@ -828,7 +841,8 @@
           for (const s of parsed.saved) {
             if (!s || !s.id || !s.title) continue;
             if (!state.saved.some((x) => x.id === s.id)) {
-              state.saved.push(s);
+              const sanitized = { ...s, url: safeHttpUrl(s.url) || "" };
+              state.saved.push(sanitized);
               addedSaved += 1;
             }
           }
@@ -914,7 +928,7 @@
     try {
       await loadSources();
     } catch {
-      // Proceed even if sources fail
+      showToast("公开信源列表加载缓慢，正在尝试直接拉取标讯");
     }
     await runSearch();
   }
